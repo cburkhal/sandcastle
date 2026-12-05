@@ -41,7 +41,7 @@ Check with `gh secret list --repo cburkhal/sandcastle`. Then delete the `.p12` f
 
 ## 4. Release
 
-1. Set the same version in `Cargo.toml`, `ui/Cargo.toml` and `ui/tauri.conf.json`, merge to `main`. To try signing and notarization without a release, run the workflow by hand: `gh workflow run release --ref main`.
+1. Set the same version in `Cargo.toml`, `ui/Cargo.toml` and `ui/tauri.conf.json`, merge to `main`. To try signing and notarization without a release, run the workflow by hand: `gh workflow run release --ref <branch>`. A manual run keeps the `.dmg` as a workflow artifact for 7 days: `gh run download <run id> --repo cburkhal/sandcastle`. Use this to test a branch on a Mac without Rust.
 2. Tag and push: `git tag -a v<version> -m "sandcastle v<version>" && git push origin v<version>`.
 3. The workflow run prints the version and the `sha256` of the `.dmg` at the end.
 4. In the tap (https://github.com/cburkhal/homebrew-tap): set that version and checksum in `Casks/sandcastle.rb`. In `Formula/sandcastle.rb` (the CLI alone, built from source) set the tag in `url` and the `sha256` of the tag's source tarball. Both install a `sandcastle` command; the cask's caveats say to install only one. Check both files with `brew style`, and the cask with `brew fetch --cask cburkhal/tap/sandcastle` (style does not catch every invalid stanza).
