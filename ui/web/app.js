@@ -251,6 +251,38 @@ function plainButton(text, onClick) {
   return button;
 }
 
+// A spinner line next to a button deep in the setup list, where the busy
+// line at the top is out of view. `during` runs while it shows; on failure
+// the error banner at the top is scrolled into view.
+function inlineStatus() {
+  const line = document.createElement("p");
+  line.className = "busy-inline";
+  line.setAttribute("role", "status");
+  line.hidden = true;
+  const spinner = document.createElement("span");
+  spinner.className = "spinner";
+  spinner.setAttribute("aria-hidden", "true");
+  const text = document.createElement("span");
+  line.append(spinner, text);
+  return {
+    line,
+    async during(message, controls, action) {
+      text.textContent = message;
+      line.hidden = false;
+      for (const control of controls) control.disabled = true;
+      let ok = false;
+      try {
+        ok = await action();
+      } finally {
+        line.hidden = true;
+        for (const control of controls) control.disabled = false;
+      }
+      if (!ok) $("error").scrollIntoView({ block: "nearest", behavior: "smooth" });
+      return ok;
+    },
+  };
+}
+
 // Quick actions: no busy state, an error shows in the banner.
 async function quick(failed, action) {
   try {
@@ -292,15 +324,19 @@ function fixRow(fix) {
     sum.className = "mono";
     sum.textContent = fix.value.sha256;
     where.append(sum, ".");
-    const install = plainButton("Download and install", () => run(
-      { busy: "Downloading Apple container (about 170 MB) and checking it.", failed: "Could not download Apple container", kind: "installer" },
-      async () => {
-        await invoke("download_installer", { url: fix.value.url });
-        addNotices(["macOS Installer is open. Finish it there; the setup list updates by itself."]);
-      },
+    const status = inlineStatus();
+    const install = plainButton("Download and install", () => status.during(
+      "Downloading Apple container (about 170 MB) and checking it.", [install],
+      () => run(
+        { busy: "Downloading Apple container (about 170 MB) and checking it.", failed: "Could not download Apple container", kind: "installer" },
+        async () => {
+          await invoke("download_installer", { url: fix.value.url });
+          addNotices(["macOS Installer is open. Finish it there; the setup list updates by itself."]);
+        },
+      ),
     ));
     install.className = "primary";
-    row.append(install, where);
+    row.append(install, status.line, where);
   } else if (fix.kind === "link") {
     const url = document.createElement("span");
     url.className = "mono";
@@ -396,7 +432,10 @@ function loginForm() {
   });
 
   const submit = make("button", { type: "submit", className: "primary", textContent: "Log in" });
-  form.append(field("Server", servers.group), selfHosted, kinds.group, withPassword, withKey, submit);
+  const status = inlineStatus();
+  const actions = make("div", { className: "actions" });
+  actions.append(submit, status.line);
+  form.append(field("Server", servers.group), selfHosted, kinds.group, withPassword, withKey, actions);
   servers.pick(server);
   kinds.pick(kind);
   // Start from the server the CLI is set to.
@@ -412,8 +451,13 @@ function loginForm() {
       ? { kind, email: email.value, password: password.value, method: Number(method.value), code: codeBlock.hidden ? null : code.value }
       : { kind, client_id: clientId.value, client_secret: clientSecret.value };
     let outcome = null;
-    const ok = await run({ busy: "Logging in to Bitwarden.", failed: "Could not log in to Bitwarden", kind: "login" },
-      async () => { outcome = await invoke("secrets_login", { server: target, form: loginForm }); });
+    const host = target.replace(/^https:\/\//, "");
+    const controls = [...form.querySelectorAll("input, select, button")];
+    submit.textContent = "Logging in…";
+    const ok = await status.during(`Logging in to ${host}. This can take a few seconds.`, controls, () =>
+      run({ busy: "Logging in to Bitwarden.", failed: "Could not log in to Bitwarden", kind: "login" },
+        async () => { outcome = await invoke("secrets_login", { server: target, form: loginForm }); }));
+    submit.textContent = "Log in";
     if (!ok) return;
     if (outcome === "code_required") {
       codeBlock.hidden = false;

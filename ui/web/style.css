@@ -95,6 +95,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   width: 18px; height: 18px; flex: none; border-radius: 50%;
   border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite;
 }
+.busy-inline { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--selected); font-size: 13px; font-weight: 500; }
+.busy-inline[hidden] { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
 #setup { display: flex; flex-direction: column; gap: 16px; max-width: 680px; }
@@ -130,6 +132,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 #requirements form.login .pair > div { flex: 1; }
 #requirements form.login .segments { flex-direction: row; gap: 0; }
 #requirements form.login .segments button { min-height: 36px; font-size: 13px; }
+#requirements form.login .actions { flex-direction: row; align-items: center; gap: 12px; flex-wrap: wrap; }
 #requirements form.login button.primary { align-self: flex-start; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .problem { font-size: 12px; color: var(--error); }
