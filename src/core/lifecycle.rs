@@ -26,9 +26,15 @@ pub fn init(cx: &App, with_firewall: bool) -> Result<()> {
     }
     config::load(cx.home)?;
     if with_firewall {
-        firewall::install_anchor()?;
+        firewall::install_anchor(firewall::Prompt::Terminal)?;
     }
+    build_image(cx)?;
+    Ok(())
+}
 
+/// Build the box image and return its digest. Starts the runtime if needed.
+pub fn build_image(cx: &App) -> Result<String> {
+    cx.runtime.ensure_started()?;
     let image = cx.agent.image();
     let build_dir = state::dir(cx.home).join("build");
     fs::create_dir_all(&build_dir)?;
@@ -42,7 +48,7 @@ pub fn init(cx: &App, with_firewall: bool) -> Result<()> {
         .image_digest(&image.tag)?
         .ok_or_else(|| anyhow!("image {} is missing after the build", image.tag))?;
     println!("Image {} ready ({digest})", image.tag);
-    Ok(())
+    Ok(digest)
 }
 
 /// `sandcastle doctor`: check what `up` relies on. Prompts for nothing.

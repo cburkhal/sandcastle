@@ -173,9 +173,10 @@ impl SandboxRuntime for AppleContainer {
         const TITLE: &str = "Apple container installed";
         match call(&strings(&["--version"]), None) {
             Ok(output) if output.status.success() => {
-                vec![Requirement::met(TITLE, String::from_utf8_lossy(&output.stdout).trim().to_string())]
+                vec![Requirement::met("runtime", TITLE, String::from_utf8_lossy(&output.stdout).trim().to_string())]
             }
             _ => vec![Requirement::missing(
+                "runtime",
                 TITLE,
                 "Apple's tool that runs each box in its own VM. Download the signed installer \
                  (container-<version>-installer-signed.pkg) from its releases page and open it. \

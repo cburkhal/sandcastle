@@ -173,17 +173,18 @@ impl SecretStore for Bitwarden {
                 )
             };
             return vec![
-                Requirement::missing(INSTALLED, detail, vec![fix]),
-                Requirement::missing(LOGGED_IN, "Possible once the Bitwarden CLI is installed.", Vec::new()),
+                Requirement::missing("secrets-installed", INSTALLED, detail, vec![fix]),
+                Requirement::missing("secrets-login", LOGGED_IN, "Possible once the Bitwarden CLI is installed.", Vec::new()),
             ];
         };
-        let installed = Requirement::met(INSTALLED, "Found `bw`.");
+        let installed = Requirement::met("secrets-installed", INSTALLED, "Found `bw`.");
         let logged_in = match parse_status(&String::from_utf8_lossy(&output.stdout)) {
             Ok(status) if status == "unauthenticated" => {
                 if keychain_has(KEYCHAIN_CLIENT_ID) && keychain_has(KEYCHAIN_CLIENT_SECRET) {
-                    Requirement::met(LOGGED_IN, "Not yet; sandcastle logs in with the API key from the macOS Keychain when you unlock.")
+                    Requirement::met("secrets-login", LOGGED_IN, "Not yet; sandcastle logs in with the API key from the macOS Keychain when you unlock.")
                 } else {
                     Requirement::missing(
+                        "secrets-login",
                         LOGGED_IN,
                         "Needed once on this Mac: it downloads your vault, still encrypted, and asks for your email, \
                          master password and second factor. If your vault is not on bitwarden.com (EU cloud or \
@@ -192,8 +193,8 @@ impl SecretStore for Bitwarden {
                     )
                 }
             }
-            Ok(status) => Requirement::met(LOGGED_IN, format!("Logged in; the vault is {status}.")),
-            Err(error) => Requirement::missing(LOGGED_IN, format!("{error:#}"), vec![Fix::Command("bw status".into())]),
+            Ok(status) => Requirement::met("secrets-login", LOGGED_IN, format!("Logged in; the vault is {status}.")),
+            Err(error) => Requirement::missing("secrets-login", LOGGED_IN, format!("{error:#}"), vec![Fix::Command("bw status".into())]),
         };
         vec![installed, logged_in]
     }

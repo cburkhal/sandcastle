@@ -32,25 +32,33 @@ fn has_anchor_line(pf_conf: &str) -> bool {
     pf_conf.lines().any(|line| line.trim() == ANCHOR_LINE)
 }
 
-fn sudo(reason: &str, why: &str) -> Command {
+/// `sudo` with its options, ready for the program and its arguments.
+/// `askpass`: ask through that program (`sudo -A`) instead of the terminal.
+/// Options must come before the program: after it they are its arguments.
+fn sudo(reason: &str, why: &str, askpass: Option<&std::path::Path>) -> Command {
     println!("\n>> macOS login password or Touch ID (sudo, admin rights on this Mac)");
     println!("   Needed to: {reason}");
     println!("   Why: {why}");
     println!("   (No prompt appears if sudo was used in this terminal a moment ago.)");
     let mut command = Command::new("sudo");
     command.args(["-p", "   macOS password for %u: "]);
+    if let Some(program) = askpass {
+        command.arg("-A").env("SUDO_ASKPASS", program);
+    }
     command
 }
 
 /// Add the anchor line to `/etc/pf.conf` and load it. Keeps a backup and
 /// restores it if pf rejects the new file.
-pub fn install_anchor() -> Result<()> {
+pub fn install_anchor(prompt: Prompt) -> Result<()> {
     if anchor_configured()? {
         return Ok(());
     }
     // The file is checked with `pfctl -n` before it replaces the live rules.
+    // The first line tells sandcastle that sudo let the script run.
     let script = format!(
-        r#"set -e
+        r#"echo running
+set -e
 cp {PF_CONF} {PF_CONF}.sandcastle-backup
 printf '\n# sandcastle: rules for each running box are loaded below this anchor.\n%s\n' '{ANCHOR_LINE}' >> {PF_CONF}
 if ! pfctl -nf {PF_CONF} 2>/dev/null; then
@@ -60,17 +68,38 @@ if ! pfctl -nf {PF_CONF} 2>/dev/null; then
 fi
 pfctl -f {PF_CONF} 2>/dev/null"#
     );
-    let status = sudo(
-        &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
-        "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
-    )
-        .args(["/bin/sh", "-c", &script])
-        .status()?;
-    if !status.success() {
+    let command = |askpass| {
+        let mut command = sudo(
+            &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
+            "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
+            askpass,
+        );
+        command.args(["/bin/sh", "-c", &script]);
+        command
+    };
+    let succeeded = match prompt {
+        Prompt::Terminal => run_marked(command(None))?.unwrap_or(false),
+        // As in `Firewall::start`: Touch ID first, the password dialog second.
+        Prompt::Askpass(program) => match run_marked(command(None))? {
+            Some(succeeded) => succeeded,
+            None => run_marked(command(Some(program)))?
+                .ok_or_else(|| anyhow!("sudo did not run (wrong password, cancelled, or no admin rights?)"))?,
+        },
+    };
+    if !succeeded {
         bail!("could not add the anchor line to {PF_CONF}");
     }
     println!("Added `{ANCHOR_LINE}` to {PF_CONF}.");
     Ok(())
+}
+
+/// Run a script that prints `running` first. `None`: sudo refused and the
+/// script never ran; otherwise whether it succeeded.
+fn run_marked(mut command: Command) -> Result<Option<bool>> {
+    // stderr stays visible on a terminal: sudo and pfctl explain failures there.
+    let output = command.stdout(Stdio::piped()).stderr(Stdio::inherit()).output().context("could not start sudo")?;
+    let ran = String::from_utf8_lossy(&output.stdout).lines().next() == Some("running");
+    Ok(ran.then_some(output.status.success()))
 }
 
 /// The rules for one box, by bridge interface so that IPv6 is covered too.
@@ -207,30 +236,27 @@ enum Started {
 impl Firewall {
     /// Start the helper. This is where the sudo prompt appears.
     pub fn start(prompt: Prompt) -> Result<Self> {
-        let command = || {
+        let command = |askpass| {
             let mut command = sudo(
                 "load firewall (pf) rules for each box, and remove them when it stops",
                 "a box may reach only sandcastle's relay on this Mac, and only this Mac may reach the box",
+                askpass,
             );
             command.args(["/bin/sh", "-c", HELPER, "sandcastle-firewall", HELPER_STATE_DIR]);
             command
         };
         let started = match prompt {
-            Prompt::Terminal => Self::spawn(command())?,
+            Prompt::Terminal => Self::spawn(command(None))?,
             Prompt::Askpass(program) => {
                 // `sudo -A` goes straight to the askpass program and never
                 // offers Touch ID (checked on macOS 27, 2026-11-13). Plain
                 // `sudo` offers it even without a terminal, and fails at once
                 // when Touch ID is not set up for sudo or is cancelled. So:
                 // Touch ID first, the password dialog second.
-                let mut plain = command();
+                let mut plain = command(None);
                 plain.stderr(Stdio::null());
                 match Self::spawn(plain)? {
-                    Started::Refused => {
-                        let mut dialog = command();
-                        dialog.arg("-A").env("SUDO_ASKPASS", program);
-                        Self::spawn(dialog)?
-                    }
+                    Started::Refused => Self::spawn(command(Some(program)))?,
                     other => other,
                 }
             }
@@ -325,6 +351,18 @@ impl Drop for Firewall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marked_script_tells_refused_from_failed() {
+        let run = |script: &str| run_marked({
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }).unwrap();
+        assert_eq!(run("echo running; exit 0"), Some(true));
+        assert_eq!(run("echo running; exit 1"), Some(false));
+        assert_eq!(run("exit 1"), None, "sudo refused: the script never printed its marker");
+    }
 
     #[test]
     fn anchor_line_is_recognised_exactly() {

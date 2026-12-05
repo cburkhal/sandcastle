@@ -10,7 +10,10 @@
 <nav aria-label="Boxes">
   <div class="brand">
     <span class="name">sandcastle <span id="version" class="label"></span></span>
-    <button id="add" class="icon" aria-label="Add a folder" disabled>+</button>
+    <span class="actions">
+      <button id="open-settings" class="icon" aria-label="Settings" aria-pressed="false">⚙</button>
+      <button id="add" class="icon" aria-label="Add a folder" disabled>+</button>
+    </span>
   </div>
   <p class="label">Boxes</p>
   <div id="boxes"></div>
@@ -42,6 +45,53 @@
     </div>
     <ol id="requirements"></ol>
   </section>
+
+  <form id="settings" hidden novalidate>
+    <div class="heading">
+      <h1>Settings</h1>
+      <p class="hint">Saved to ~/.config/sandcastle/config.toml. Other lines in that file stay as they are.</p>
+    </div>
+    <fieldset>
+      <legend>LLM gateway</legend>
+      <div>
+        <label for="llm-url">Gateway URL</label>
+        <input id="llm-url" autocomplete="off" spellcheck="false" placeholder="https://<litellm-host>">
+        <p class="hint">Starts with https://, or a reference such as bitwarden://&lt;item&gt;/uri.</p>
+      </div>
+      <div>
+        <label for="llm-key">Key reference</label>
+        <input id="llm-key" autocomplete="off" spellcheck="false" placeholder="bitwarden://<item name>/password">
+        <p class="hint">Where the key is in your vault, never the key itself. It is read when you unlock.</p>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Hosts boxes may reach</legend>
+      <div>
+        <label for="egress">One host per line, exact names</label>
+        <textarea id="egress" rows="5" spellcheck="false" aria-describedby="egress-hint egress-warning"></textarea>
+        <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
+        <p id="egress-warning" class="warning" hidden></p>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Limits for each box</legend>
+      <div class="pair">
+        <div>
+          <label for="cpus">CPUs</label>
+          <input id="cpus" type="number" min="1" step="1">
+        </div>
+        <div>
+          <label for="memory">Memory</label>
+          <input id="memory" spellcheck="false" placeholder="4G">
+        </div>
+      </div>
+    </fieldset>
+    <p id="settings-note" class="hint">Changes apply to boxes started after saving. A new gateway or key takes effect at the next unlock.</p>
+    <div class="actions">
+      <button id="settings-save" class="primary" type="submit">Save</button>
+      <button id="settings-close" type="button">Close</button>
+    </div>
+  </form>
 
   <form id="unlock" hidden>
     <h1>Unlock sandcastle</h1>

@@ -8,6 +8,10 @@ let current = { unlocked: false, firewall: true, needs_password: true, boxes: []
 // The setup list as last drawn, so a refresh does not rebuild it (and move
 // keyboard focus) when nothing changed.
 let drawnRequirements = null;
+// "settings" while the settings view is open, otherwise null.
+let view = null;
+// The settings as last read or saved, to tell which hosts are new.
+let savedSettings = null;
 let selected = null;
 // The command that runs: { kind, box } or null. The window is inert meanwhile.
 let busy = null;
@@ -158,6 +162,12 @@ function render() {
   $("firewall-state").textContent = current.firewall
     ? (current.unlocked ? "Firewall helper active" : "")
     : "WARNING: started with --no-firewall. Boxes can reach other services on this Mac.";
+  const settingsOpen = view === "settings";
+  $("settings").hidden = !settingsOpen;
+  $("open-settings").setAttribute("aria-pressed", String(settingsOpen));
+  $("open-settings").disabled = working;
+  $("settings-note").hidden = !current.unlocked;
+  $("settings-save").disabled = working;
   $("lock").hidden = !current.unlocked;
   $("lock").disabled = working;
   $("add").disabled = working || !current.unlocked;
@@ -165,13 +175,13 @@ function render() {
   // Locked: either what must be set up first, or the unlock form. The form
   // stays visible while unlocking, so it is clear that something happens.
   const blocked = !current.unlocked && current.requirements.some((r) => !r.met);
-  $("setup").hidden = !blocked;
+  $("setup").hidden = !blocked || settingsOpen;
   const requirements = JSON.stringify(current.requirements);
   if (requirements !== drawnRequirements) {
     $("requirements").replaceChildren(...current.requirements.map(requirementItem));
     drawnRequirements = requirements;
   }
-  $("unlock").hidden = current.unlocked || blocked;
+  $("unlock").hidden = current.unlocked || blocked || settingsOpen;
   $("password-row").hidden = !current.needs_password;
   $("sudo-hint").hidden = !current.firewall || unlocking;
   $("password").disabled = working;
@@ -184,9 +194,9 @@ function render() {
     $(`step-${number}`).className = number < unlockStep ? "done" : number === unlockStep ? "current" : "";
   }
 
-  const showDetail = current.unlocked && box !== null;
+  const showDetail = current.unlocked && box !== null && !settingsOpen;
   $("detail").hidden = !showDetail;
-  $("empty").hidden = !(current.unlocked && box === null) || working;
+  $("empty").hidden = !(current.unlocked && box === null) || working || settingsOpen;
   if (showDetail) {
     $("box-name").textContent = folderName(box.repo);
     $("box-repo").textContent = box.repo;
@@ -272,9 +282,80 @@ function fixRow(fix) {
     row.append(url, plainButton("Open download page", () => quick("Could not open the page", () => invoke("open_link", { url: fix.value }))));
   } else if (fix.kind === "edit_config") {
     row.append(plainButton("Open config file", () => quick("Could not open the config file", () => invoke("open_config"))));
+  } else if (fix.kind === "settings") {
+    const open = plainButton("Open settings", openSettings);
+    open.className = "primary";
+    row.append(open);
+  } else if (fix.kind === "run" && fix.value === "build_image") {
+    row.append(plainButton("Build image", () => quick("Could not start the build", async () => {
+      await invoke("build_image");
+      await refresh();
+    })));
+  } else if (fix.kind === "run" && fix.value === "add_firewall_line") {
+    const add = plainButton("Add the line", () => run(
+      { busy: "Waiting for Touch ID or your macOS password.", failed: "Could not add the firewall line", kind: "firewall" },
+      () => invoke("add_firewall_line"),
+    ));
+    add.className = "primary";
+    row.append(add);
   }
   return row;
 }
+
+// Host names as the app saves them: trimmed, lower case, no empty lines.
+const hostLines = (text) => text.split("\n").map((line) => line.trim().toLowerCase()).filter(Boolean);
+
+function showNewHosts() {
+  const saved = savedSettings ? savedSettings.egress_allow : [];
+  const added = hostLines($("egress").value).filter((host) => !saved.includes(host));
+  $("egress-warning").hidden = added.length === 0;
+  $("egress-warning").textContent = added.length === 0 ? ""
+    : `New: ${added.join(", ")}. Every box can send data to these hosts, for example your code. Add only hosts you would trust with it.`;
+}
+
+async function openSettings() {
+  try {
+    savedSettings = await invoke("get_settings");
+  } catch (error) {
+    showError("Could not read the settings", error);
+    return;
+  }
+  $("llm-url").value = savedSettings.llm_base_url;
+  $("llm-key").value = savedSettings.llm_api_key;
+  $("egress").value = savedSettings.egress_allow.join("\n");
+  $("cpus").value = String(savedSettings.cpus);
+  $("memory").value = savedSettings.memory;
+  showNewHosts();
+  view = "settings";
+  render();
+  $("llm-url").focus();
+}
+
+function closeSettings() {
+  view = null;
+  render();
+  $("open-settings").focus();
+}
+
+$("open-settings").addEventListener("click", () => (view === "settings" ? closeSettings() : openSettings()));
+$("settings-close").addEventListener("click", closeSettings);
+$("egress").addEventListener("input", showNewHosts);
+$("settings").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const settings = {
+    llm_base_url: $("llm-url").value,
+    llm_api_key: $("llm-key").value,
+    egress_allow: hostLines($("egress").value),
+    cpus: Math.max(0, Number.parseInt($("cpus").value, 10) || 0),
+    memory: $("memory").value,
+  };
+  const ok = await run({ busy: "Saving the settings.", failed: "Could not save the settings", kind: "settings" },
+    () => invoke("save_settings", { settings }));
+  if (ok) {
+    savedSettings = null;
+    closeSettings();
+  }
+});
 
 $("check-again").addEventListener("click", () => run(
   { busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" },

@@ -25,20 +25,43 @@ use sandcastle::runtime::apple_container::AppleContainer;
 use sandcastle::runtime::BoxState;
 use sandcastle::secrets::bitwarden::Bitwarden;
 use sandcastle::secrets::Secret;
-use sandcastle::setup::{self, Fix, Requirement};
+use sandcastle::core::config::Settings;
+use sandcastle::setup::{self, Action, Fix, Requirement};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
 static RUNTIME: AppleContainer = AppleContainer;
 static AGENT: OpenCode = OpenCode;
 
-/// Shown when Touch ID is not set up for sudo or was cancelled (`sudo -A`).
-/// Fixed text only.
-const ASKPASS: &str = r#"#!/bin/sh
-exec /usr/bin/osascript \
-  -e 'display dialog "sandcastle needs your macOS login password (sudo) to load firewall rules. A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box." default answer "" with hidden answer with title "sandcastle" with icon caution' \
-  -e 'text returned of result'
-"#;
+/// What the password dialog says when unlocking.
+const ASKPASS_UNLOCK: &str = "sandcastle needs your macOS login password (sudo) to load firewall rules. \
+A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box.";
+/// What the password dialog says when adding the firewall line.
+const ASKPASS_ANCHOR: &str = "sandcastle needs your macOS login password (sudo) to add one line to /etc/pf.conf. \
+It gives sandcastle a place for the firewall rules of each box and allows or blocks nothing by itself.";
+
+/// Write the program `sudo -A` runs when Touch ID is not set up for sudo or
+/// was cancelled. `message` is one of the fixed texts above: no quotes.
+fn write_askpass(home: &Path, name: &str, message: &str) -> anyhow::Result<PathBuf> {
+    let script = format!(
+        "#!/bin/sh\nexec /usr/bin/osascript \\\n  -e 'display dialog \"{message}\" default answer \"\" with hidden answer with title \"sandcastle\" with icon caution' \\\n  -e 'text returned of result'\n"
+    );
+    let path = state::dir(home).join(name);
+    std::fs::create_dir_all(state::dir(home))?;
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}
+
+/// The app makes sure the box image exists without a click (owner decision,
+/// 2026-12-05): no root, no secret, only time and a download.
+#[derive(Debug, Clone, PartialEq)]
+enum ImageJob {
+    NotStarted,
+    Running,
+    Finished,
+    Failed(String),
+}
 
 struct Inner {
     home: PathBuf,
@@ -55,6 +78,7 @@ struct Inner {
     /// The last setup check and when it ran: `bw status` alone takes about
     /// a second, too slow for every refresh of the window.
     requirements: std::sync::Mutex<Option<(Instant, Vec<Requirement>)>>,
+    image_job: std::sync::Mutex<ImageJob>,
 }
 
 /// How long a setup check is reused. The window refreshes every 5 seconds.
@@ -79,25 +103,39 @@ impl Inner {
 
     /// What must be in place before a session can open, each with what to
     /// do. Blocking (it runs `bw` and `container`); reused for a few seconds
-    /// unless `fresh`.
-    fn requirements(&self, fresh: bool) -> Vec<Requirement> {
-        if !fresh {
-            if let Ok(cached) = self.requirements.lock() {
-                if let Some((at, list)) = cached.as_ref() {
-                    if at.elapsed() < REQUIREMENTS_TTL {
-                        return list.clone();
-                    }
-                }
+    /// unless `fresh`. Starts the image job the first time the runtime is
+    /// there.
+    fn requirements(self: &Arc<Self>, fresh: bool) -> Vec<Requirement> {
+        let cached = if fresh { None } else { self.cached_requirements() };
+        let list = cached.unwrap_or_else(|| {
+            // The default config holds no secret and only restrictive
+            // defaults, so it is written without asking. A failure shows up
+            // in the list.
+            let _ = config::write_default(&self.home);
+            let list = sandcastle::core::setup::requirements(&self.cx(), &Bitwarden::new(), self.firewall);
+            if let Ok(mut cached) = self.requirements.lock() {
+                *cached = Some((Instant::now(), list.clone()));
             }
+            list
+        });
+        let runtime = list.iter().any(|requirement| requirement.id == "runtime" && requirement.met);
+        if runtime && self.image_job() == ImageJob::NotStarted {
+            self.start_image_job();
         }
-        // The default config holds no secret and only restrictive defaults,
-        // so it is written without asking. A failure shows up in the list.
-        let _ = config::write_default(&self.home);
-        let list = sandcastle::core::setup::requirements(&self.cx(), &Bitwarden::new(), self.firewall, &cli_command());
+        self.with_image_job(list)
+    }
+
+    fn cached_requirements(&self) -> Option<Vec<Requirement>> {
+        let cached = self.requirements.lock().ok()?;
+        let (at, list) = cached.as_ref()?;
+        (at.elapsed() < REQUIREMENTS_TTL).then(|| list.clone())
+    }
+
+    /// The next check runs instead of reusing the last one.
+    fn forget_requirements(&self) {
         if let Ok(mut cached) = self.requirements.lock() {
-            *cached = Some((Instant::now(), list.clone()));
+            *cached = None;
         }
-        list
     }
 
     /// Whether `fix` is one the setup list offers right now. The window can
@@ -107,6 +145,65 @@ impl Inner {
             .lock()
             .map(|cached| cached.as_ref().is_some_and(|(_, list)| list.iter().any(|r| r.fixes.contains(fix))))
             .unwrap_or(false)
+    }
+
+    fn image_job(&self) -> ImageJob {
+        self.image_job.lock().map(|job| job.clone()).unwrap_or(ImageJob::NotStarted)
+    }
+
+    /// Start Apple container and build the image if it is missing, in the
+    /// background. Does nothing while a build runs.
+    fn start_image_job(self: &Arc<Self>) {
+        {
+            let Ok(mut job) = self.image_job.lock() else { return };
+            if *job == ImageJob::Running {
+                return;
+            }
+            *job = ImageJob::Running;
+        }
+        let inner = Arc::clone(self);
+        std::thread::spawn(move || {
+            let cx = inner.cx();
+            let result = cx.runtime.ensure_started().and_then(|()| {
+                if sandcastle::core::setup::image_state(&cx) == sandcastle::core::setup::ImageState::Built {
+                    return Ok(());
+                }
+                lifecycle::build_image(&cx).map(|_| ())
+            });
+            if let Ok(mut job) = inner.image_job.lock() {
+                *job = match result {
+                    Ok(()) => ImageJob::Finished,
+                    Err(error) => ImageJob::Failed(format!("{error:#}")),
+                };
+            }
+            inner.forget_requirements();
+        });
+    }
+
+    /// The image step as the running or failed job sees it.
+    fn with_image_job(&self, mut list: Vec<Requirement>) -> Vec<Requirement> {
+        let job = self.image_job();
+        if let Some(step) = list.iter_mut().find(|requirement| requirement.id == "image") {
+            match job {
+                ImageJob::Running => {
+                    step.met = false;
+                    step.detail = "Starting Apple container and building the image if needed. The first build \
+                        downloads a few hundred MB and takes a few minutes; do the other steps meanwhile."
+                        .into();
+                    step.fixes = Vec::new();
+                }
+                ImageJob::Failed(error) => {
+                    step.met = false;
+                    step.detail = format!(
+                        "The build failed: {error}. To see the full output, run in Terminal: {} init",
+                        cli_command()
+                    );
+                    step.fixes = vec![Fix::Run(Action::BuildImage)];
+                }
+                ImageJob::NotStarted | ImageJob::Finished => {}
+            }
+        }
+        list
     }
 }
 
@@ -228,6 +325,44 @@ async fn check_again(inner: Shared<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Build the box image again (after a failed build), in the background.
+#[tauri::command]
+fn build_image(inner: Shared<'_>) {
+    inner.start_image_job();
+}
+
+/// Add sandcastle's line to /etc/pf.conf: Touch ID, or a password dialog.
+#[tauri::command]
+async fn add_firewall_line(inner: Shared<'_>) -> Result<(), String> {
+    if !inner.firewall {
+        return Err("started with --no-firewall; no firewall line is needed".into());
+    }
+    let worker = Arc::clone(&inner);
+    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+        let askpass = write_askpass(&worker.home, "askpass-anchor.sh", ASKPASS_ANCHOR)?;
+        sandcastle::firewall::install_anchor(Prompt::Askpass(&askpass))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    inner.forget_requirements();
+    result.map_err(text)
+}
+
+/// The values the settings view edits.
+#[tauri::command]
+fn get_settings(inner: Shared<'_>) -> Result<Settings, String> {
+    config::write_default(&inner.home).map_err(text)?;
+    config::load(&inner.home).map(|config| Settings::of(&config)).map_err(text)
+}
+
+/// Save the settings view. Every problem comes back at once, one per line.
+#[tauri::command]
+fn save_settings(inner: Shared<'_>, settings: Settings) -> Result<(), String> {
+    config::save_settings(&inner.home, &settings).map_err(text)?;
+    inner.forget_requirements();
+    Ok(())
+}
+
 /// Put a command from the setup list on the clipboard.
 #[tauri::command]
 fn copy_command(inner: Shared<'_>, command: String) -> Result<(), String> {
@@ -318,15 +453,8 @@ async fn unlock(inner: Shared<'_>, password: Option<String>) -> Result<(), Strin
             Some(password) if !password.is_empty() => Bitwarden::with_password(Secret::new(password)),
             _ => Bitwarden::new(),
         };
-        let askpass = state::dir(&inner.home).join("askpass.sh");
-        let prompt = if inner.firewall {
-            std::fs::create_dir_all(state::dir(&inner.home))?;
-            std::fs::write(&askpass, ASKPASS)?;
-            std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700))?;
-            Some(Prompt::Askpass(&askpass))
-        } else {
-            None
-        };
+        let askpass = if inner.firewall { Some(write_askpass(&inner.home, "askpass.sh", ASKPASS_UNLOCK)?) } else { None };
+        let prompt = askpass.as_deref().map(Prompt::Askpass);
         Session::open(&cx, &mut store, prompt, &|step| {
             let number = match step {
                 Step::Sudo => UNLOCK_SUDO,
@@ -488,13 +616,14 @@ fn main() {
         notices: Default::default(),
         told_refused: Default::default(),
         requirements: Default::default(),
+        image_job: std::sync::Mutex::new(ImageJob::NotStarted),
     });
 
     let on_exit = Arc::clone(&inner);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, add_firewall_line, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {
@@ -507,6 +636,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::search_path;
+
+    #[test]
+    fn askpass_scripts_are_shell_that_shows_the_fixed_text() {
+        let home = std::env::temp_dir().join(format!("sandcastle-askpass-{}", std::process::id()));
+        for message in [super::ASKPASS_UNLOCK, super::ASKPASS_ANCHOR] {
+            assert!(!message.contains(['"', '\'', '\\']), "the text is pasted into quotes");
+            let path = super::write_askpass(&home, "askpass.sh", message).unwrap();
+            let script = std::fs::read_to_string(&path).unwrap();
+            assert!(script.starts_with("#!/bin/sh\nexec /usr/bin/osascript \\\n"), "{script}");
+            assert!(script.contains(&format!("display dialog \"{message}\" default answer \"\" with hidden answer")), "{script}");
+            let syntax = std::process::Command::new("sh").arg("-n").arg(&path).status().unwrap();
+            assert!(syntax.success());
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn search_path_gains_the_missing_folders_once() {
