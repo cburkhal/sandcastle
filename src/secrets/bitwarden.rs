@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, bail, Context, Result};
 
 use super::{Secret, SecretStore};
+use crate::setup::{self, Fix, Requirement};
 
 const BIN: &str = "bw";
 /// Keychain entries for a Bitwarden personal API key (see README.md).
@@ -76,6 +77,18 @@ impl Bitwarden {
         }
         Ok(())
     }
+}
+
+/// Whether the user's Keychain has a generic password for `service`. Reads
+/// only its attributes, so macOS never asks to allow access.
+fn keychain_has(service: &str) -> bool {
+    let Ok(user) = std::env::var("USER") else { return false };
+    Command::new("security")
+        .args(["find-generic-password", "-a", &user, "-s", service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Read a generic password from the user's Keychain, if present.
@@ -142,6 +155,47 @@ impl SecretStore for Bitwarden {
         println!();
         self.session = Some(Secret::new(session.trim().to_string()));
         Ok(())
+    }
+
+    fn requirements(&self) -> Vec<Requirement> {
+        const INSTALLED: &str = "Bitwarden CLI installed";
+        const LOGGED_IN: &str = "Bitwarden CLI logged in";
+        // One call answers both: `bw status` fails to start without the CLI.
+        let Ok(output) = Command::new(BIN).arg("status").stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+            let (detail, fix) = if setup::on_path("brew") {
+                ("sandcastle reads the LLM key from Bitwarden through its command-line tool, `bw`.", Fix::Command("brew install bitwarden-cli".into()))
+            } else {
+                (
+                    "sandcastle reads the LLM key from Bitwarden through its command-line tool, `bw`. \
+                     Homebrew is not installed: install it from brew.sh and run `brew install bitwarden-cli`, \
+                     or download `bw` from Bitwarden's page.",
+                    Fix::Link("https://bitwarden.com/help/cli/".into()),
+                )
+            };
+            return vec![
+                Requirement::missing(INSTALLED, detail, vec![fix]),
+                Requirement::missing(LOGGED_IN, "Possible once the Bitwarden CLI is installed.", Vec::new()),
+            ];
+        };
+        let installed = Requirement::met(INSTALLED, "Found `bw`.");
+        let logged_in = match parse_status(&String::from_utf8_lossy(&output.stdout)) {
+            Ok(status) if status == "unauthenticated" => {
+                if keychain_has(KEYCHAIN_CLIENT_ID) && keychain_has(KEYCHAIN_CLIENT_SECRET) {
+                    Requirement::met(LOGGED_IN, "Not yet; sandcastle logs in with the API key from the macOS Keychain when you unlock.")
+                } else {
+                    Requirement::missing(
+                        LOGGED_IN,
+                        "Needed once on this Mac: it downloads your vault, still encrypted, and asks for your email, \
+                         master password and second factor. If your vault is not on bitwarden.com (EU cloud or \
+                         self-hosted), first run: bw config server https://<bitwarden-host>",
+                        vec![Fix::Command("bw login".into())],
+                    )
+                }
+            }
+            Ok(status) => Requirement::met(LOGGED_IN, format!("Logged in; the vault is {status}.")),
+            Err(error) => Requirement::missing(LOGGED_IN, format!("{error:#}"), vec![Fix::Command("bw status".into())]),
+        };
+        vec![installed, logged_in]
     }
 
     fn resolve(&self, path: &str) -> Result<Secret> {

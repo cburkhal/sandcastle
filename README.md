@@ -166,6 +166,7 @@ cargo run -p sandcastle-ui                # run it from the source tree
 packaging/bundle.sh                       # build sandcastle.app with the CLI inside
 ```
 
+- Until everything is in place, the app shows a setup list instead of the unlock form: Apple `container` and the Bitwarden CLI installed, the CLI logged in, the config file, the firewall line and box image (`init`), and the LLM gateway. Each step says what was found and how to fix it: a download page, a command with Copy and Open Terminal buttons, or Open config file. The app never installs anything itself. It writes the default config (no secrets) when there is none, and the `init` command it shows is the full path of the CLI inside the app, so it works without the CLI on your `PATH`.
 - Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (`bw login`, or the API key in the Keychain).
 - `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
 - The chat opens in your default browser, as with the CLI.

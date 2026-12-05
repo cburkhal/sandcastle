@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::setup::Requirement;
+
 /// How a box is attached to a network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
@@ -143,4 +145,10 @@ pub trait SandboxRuntime: Send + Sync {
     fn inspect(&self, name: &str) -> Result<BoxStatus>;
     /// Last lines of the box's output, for error messages.
     fn logs(&self, name: &str, lines: usize) -> Result<String>;
+
+    /// Whether the runtime is installed, for the setup list. Quick, and
+    /// starts nothing.
+    fn requirements(&self) -> Vec<Requirement> {
+        Vec::new()
+    }
 }

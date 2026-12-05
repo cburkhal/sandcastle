@@ -33,9 +33,14 @@
   <p id="busy" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
 
   <section id="setup" hidden>
-    <h1>Setup needed</h1>
-    <p>sandcastle cannot unlock yet. This window updates itself once these are fixed:</p>
-    <ul id="problems"></ul>
+    <div class="row">
+      <div>
+        <h1>Set up sandcastle</h1>
+        <p>These must be in place before sandcastle can unlock. Tools are installed in Terminal: copy the command, open Terminal, paste. This list checks again every few seconds.</p>
+      </div>
+      <button id="check-again">Check again</button>
+    </div>
+    <ol id="requirements"></ol>
   </section>
 
   <form id="unlock" hidden>

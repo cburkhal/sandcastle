@@ -8,5 +8,6 @@ pub mod git;
 pub mod lifecycle;
 pub mod push;
 pub mod session;
+pub mod setup;
 pub mod state;
 pub mod up;
