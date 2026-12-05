@@ -9,3 +9,4 @@ pub mod firewall;
 pub mod relay;
 pub mod runtime;
 pub mod secrets;
+pub mod setup;

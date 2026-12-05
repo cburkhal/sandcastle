@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use sandcastle::agent::opencode::OpenCode;
 use sandcastle::core::lifecycle::{self, App};
@@ -19,11 +20,12 @@ use sandcastle::core::session::{self, Session, Step};
 use sandcastle::core::up::{self, RunningBox};
 use sandcastle::core::state::PushMode;
 use sandcastle::core::{config, git, push, state};
-use sandcastle::firewall::{self, Prompt};
+use sandcastle::firewall::Prompt;
 use sandcastle::runtime::apple_container::AppleContainer;
 use sandcastle::runtime::BoxState;
 use sandcastle::secrets::bitwarden::Bitwarden;
 use sandcastle::secrets::Secret;
+use sandcastle::setup::{self, Fix, Requirement};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -50,7 +52,13 @@ struct Inner {
     notices: std::sync::Mutex<Vec<String>>,
     /// Refused pushes (box, branch) the owner was already told about.
     told_refused: std::sync::Mutex<HashSet<(String, String)>>,
+    /// The last setup check and when it ran: `bw status` alone takes about
+    /// a second, too slow for every refresh of the window.
+    requirements: std::sync::Mutex<Option<(Instant, Vec<Requirement>)>>,
 }
+
+/// How long a setup check is reused. The window refreshes every 5 seconds.
+const REQUIREMENTS_TTL: Duration = Duration::from_secs(10);
 
 impl Inner {
     fn cx(&self) -> App<'_> {
@@ -69,25 +77,36 @@ impl Inner {
         }
     }
 
-    /// What is missing before a session can open, each with what to do.
-    /// Cheap checks only: this runs on every refresh of a locked window.
-    fn setup_problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
-        match config::load(&self.home) {
-            Err(error) => problems.push(format!("{error:#}. Run `sandcastle init` in a terminal.")),
-            Ok(config) if config.llm.is_none() => problems.push(format!(
-                "No LLM gateway is configured. Add an [llm] section to {} (see README.md).",
-                config::path(&self.home).display()
-            )),
-            Ok(_) => {}
+    /// What must be in place before a session can open, each with what to
+    /// do. Blocking (it runs `bw` and `container`); reused for a few seconds
+    /// unless `fresh`.
+    fn requirements(&self, fresh: bool) -> Vec<Requirement> {
+        if !fresh {
+            if let Ok(cached) = self.requirements.lock() {
+                if let Some((at, list)) = cached.as_ref() {
+                    if at.elapsed() < REQUIREMENTS_TTL {
+                        return list.clone();
+                    }
+                }
+            }
         }
-        if self.firewall && !firewall::anchor_configured().unwrap_or(false) {
-            problems.push(format!(
-                "{} has no sandcastle anchor line (a macOS update may have removed it). Run `sandcastle init` in a terminal.",
-                firewall::PF_CONF
-            ));
+        // The default config holds no secret and only restrictive defaults,
+        // so it is written without asking. A failure shows up in the list.
+        let _ = config::write_default(&self.home);
+        let list = sandcastle::core::setup::requirements(&self.cx(), &Bitwarden::new(), self.firewall, &cli_command());
+        if let Ok(mut cached) = self.requirements.lock() {
+            *cached = Some((Instant::now(), list.clone()));
         }
-        problems
+        list
+    }
+
+    /// Whether `fix` is one the setup list offers right now. The window can
+    /// copy and open only those.
+    fn offers(&self, fix: &Fix) -> bool {
+        self.requirements
+            .lock()
+            .map(|cached| cached.as_ref().is_some_and(|(_, list)| list.iter().any(|r| r.fixes.contains(fix))))
+            .unwrap_or(false)
     }
 }
 
@@ -128,20 +147,26 @@ struct Status {
     firewall: bool,
     needs_password: bool,
     boxes: Vec<BoxView>,
-    /// While locked: what must be fixed before unlocking can work.
-    problems: Vec<String>,
+    /// While locked: what must be in place before unlocking can work.
+    requirements: Vec<Requirement>,
     /// Things that happened without a click since the last call.
     notices: Vec<String>,
 }
 
 #[tauri::command]
 async fn status(inner: Shared<'_>) -> Result<Status, String> {
+    // Before taking any lock: the check can take a second.
+    let requirements = if inner.session.lock().await.is_some() {
+        Vec::new()
+    } else {
+        let worker = Arc::clone(&inner);
+        tauri::async_runtime::spawn_blocking(move || worker.requirements(false)).await.map_err(|error| error.to_string())?
+    };
     let cx = inner.cx();
     // Lock order everywhere: session first, then boxes.
     let session = inner.session.lock().await;
     let mut boxes = inner.boxes.lock().await;
     let unlocked = session.is_some();
-    let problems = if unlocked { Vec::new() } else { inner.setup_problems() };
     // With a broken config the unlock form is not shown at all.
     let needs_password = session::needs_store_password(&cx, &Bitwarden::new()).unwrap_or(true);
 
@@ -192,7 +217,81 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         })
         .collect();
     let notices = inner.notices.lock().map(|mut notices| std::mem::take(&mut *notices)).unwrap_or_default();
-    Ok(Status { version: env!("CARGO_PKG_VERSION"), unlocked, firewall: inner.firewall, needs_password, boxes: views, problems, notices })
+    Ok(Status { version: env!("CARGO_PKG_VERSION"), unlocked, firewall: inner.firewall, needs_password, boxes: views, requirements, notices })
+}
+
+/// Run the setup check now instead of reusing the last one.
+#[tauri::command]
+async fn check_again(inner: Shared<'_>) -> Result<(), String> {
+    let worker = Arc::clone(&inner);
+    tauri::async_runtime::spawn_blocking(move || worker.requirements(true)).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Put a command from the setup list on the clipboard.
+#[tauri::command]
+fn copy_command(inner: Shared<'_>, command: String) -> Result<(), String> {
+    if !inner.offers(&Fix::Command(command.clone())) {
+        return Err("this command is not part of the setup list".into());
+    }
+    let mut child = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().ok_or("could not reach the clipboard")?;
+        stdin.write_all(command.as_bytes()).map_err(|error| error.to_string())?;
+    }
+    if !child.wait().map_err(|error| error.to_string())?.success() {
+        return Err("could not copy to the clipboard".into());
+    }
+    Ok(())
+}
+
+/// Bring up Terminal, for pasting a copied command. Types nothing into it.
+#[tauri::command]
+fn open_terminal() -> Result<(), String> {
+    open(&["-a", "Terminal"])
+}
+
+/// Open a download page from the setup list in the default browser.
+#[tauri::command]
+fn open_link(inner: Shared<'_>, url: String) -> Result<(), String> {
+    if !inner.offers(&Fix::Link(url.clone())) {
+        return Err("this page is not part of the setup list".into());
+    }
+    open(&[&url])
+}
+
+/// Open the config file in the default text editor, writing the default
+/// first if there is none.
+#[tauri::command]
+fn open_config(inner: Shared<'_>) -> Result<(), String> {
+    config::write_default(&inner.home).map_err(text)?;
+    let path = config::path(&inner.home);
+    open(&["-t", &path.to_string_lossy()])
+}
+
+/// macOS `open`: hands a URL, a file or an app to the system.
+fn open(args: &[&str]) -> Result<(), String> {
+    let status = std::process::Command::new("open").args(args).status().map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("`open {}` failed", args.join(" ")));
+    }
+    Ok(())
+}
+
+/// How to run this app's own CLI from Terminal, ready to paste. The bundle
+/// has it next to the app's binary (`Contents/MacOS/sandcastle`), which is
+/// on no `PATH` unless the Homebrew cask linked it.
+fn cli_command() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join("sandcastle")))
+        .filter(|cli| cli.is_file())
+        .map(|cli| setup::shell_word(&cli.to_string_lossy()))
+        .unwrap_or_else(|| "sandcastle".into())
 }
 
 /// What the running command is waiting for. Takes no lock a command holds.
@@ -291,12 +390,7 @@ async fn open_chat(inner: Shared<'_>, name: String) -> Result<(), String> {
     let boxes = inner.boxes.lock().await;
     let running = boxes.get(&name).ok_or("this box is not running")?;
     let url = running.login_url(&inner.cx()).map_err(text)?;
-    // `open` is the macOS way to hand a URL to the default browser.
-    let opened = std::process::Command::new("open").arg(&url).status().map_err(|error| error.to_string())?;
-    if !opened.success() {
-        return Err("could not open the browser".into());
-    }
-    Ok(())
+    open(&[&url]).map_err(|_| "could not open the browser".to_string())
 }
 
 /// Bring the box's commits into the host repo. Returns its branches.
@@ -393,13 +487,14 @@ fn main() {
         progress: Default::default(),
         notices: Default::default(),
         told_refused: Default::default(),
+        requirements: Default::default(),
     });
 
     let on_exit = Arc::clone(&inner);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {

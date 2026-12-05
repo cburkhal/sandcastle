@@ -4,7 +4,10 @@ const { invoke } = window.__TAURI__.core;
 const pickFolder = window.__TAURI__.dialog.open;
 const $ = (id) => document.getElementById(id);
 
-let current = { unlocked: false, firewall: true, needs_password: true, boxes: [], problems: [], notices: [] };
+let current = { unlocked: false, firewall: true, needs_password: true, boxes: [], requirements: [], notices: [] };
+// The setup list as last drawn, so a refresh does not rebuild it (and move
+// keyboard focus) when nothing changed.
+let drawnRequirements = null;
 let selected = null;
 // The command that runs: { kind, box } or null. The window is inert meanwhile.
 let busy = null;
@@ -159,15 +162,15 @@ function render() {
   $("lock").disabled = working;
   $("add").disabled = working || !current.unlocked;
 
-  // Locked: either what must be fixed first, or the unlock form. The form
+  // Locked: either what must be set up first, or the unlock form. The form
   // stays visible while unlocking, so it is clear that something happens.
-  const blocked = !current.unlocked && current.problems.length > 0;
+  const blocked = !current.unlocked && current.requirements.some((r) => !r.met);
   $("setup").hidden = !blocked;
-  $("problems").replaceChildren(...current.problems.map((problem) => {
-    const item = document.createElement("li");
-    item.textContent = problem;
-    return item;
-  }));
+  const requirements = JSON.stringify(current.requirements);
+  if (requirements !== drawnRequirements) {
+    $("requirements").replaceChildren(...current.requirements.map(requirementItem));
+    drawnRequirements = requirements;
+  }
   $("unlock").hidden = current.unlocked || blocked;
   $("password-row").hidden = !current.needs_password;
   $("sudo-hint").hidden = !current.firewall || unlocking;
@@ -205,6 +208,78 @@ function render() {
     $("fetch").disabled = working || !box.running;
   }
 }
+
+// One step of the setup list: done or to do, what was found, and for a step
+// to do the ways to fix it. All text is set as text.
+function requirementItem(requirement) {
+  const item = document.createElement("li");
+  item.className = requirement.met ? "done" : "todo";
+  const mark = document.createElement("span");
+  mark.className = "mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = requirement.met ? "✓" : "";
+  const body = document.createElement("div");
+  const title = document.createElement("strong");
+  title.textContent = requirement.title;
+  const state = document.createElement("span");
+  state.className = "visually-hidden";
+  state.textContent = requirement.met ? " (done)" : " (to do)";
+  title.append(state);
+  const detail = document.createElement("p");
+  detail.className = "hint";
+  detail.textContent = requirement.detail;
+  body.append(title, detail);
+  if (!requirement.met) body.append(...requirement.fixes.map(fixRow));
+  item.append(mark, body);
+  return item;
+}
+
+function plainButton(text, onClick) {
+  const button = document.createElement("button");
+  button.textContent = text;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+// Quick actions: no busy state, an error shows in the banner.
+async function quick(failed, action) {
+  try {
+    await action();
+  } catch (error) {
+    showError(failed, error);
+  }
+}
+
+function fixRow(fix) {
+  const row = document.createElement("div");
+  row.className = "fix";
+  if (fix.kind === "command") {
+    const code = document.createElement("code");
+    code.className = "mono";
+    code.textContent = fix.value;
+    const copy = plainButton("Copy", () => quick("Could not copy the command", async () => {
+      await invoke("copy_command", { command: fix.value });
+      copy.textContent = "Copied";
+      setTimeout(() => { copy.textContent = "Copy"; }, 2000);
+    }));
+    copy.setAttribute("aria-label", `Copy ${fix.value}`);
+    const terminal = plainButton("Open Terminal", () => quick("Could not open Terminal", () => invoke("open_terminal")));
+    row.append(code, copy, terminal);
+  } else if (fix.kind === "link") {
+    const url = document.createElement("span");
+    url.className = "mono";
+    url.textContent = fix.value;
+    row.append(url, plainButton("Open download page", () => quick("Could not open the page", () => invoke("open_link", { url: fix.value }))));
+  } else if (fix.kind === "edit_config") {
+    row.append(plainButton("Open config file", () => quick("Could not open the config file", () => invoke("open_config"))));
+  }
+  return row;
+}
+
+$("check-again").addEventListener("click", () => run(
+  { busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" },
+  () => invoke("check_again"),
+));
 
 const PUSH_MODE_TEXT = {
   ask: "The branch waits in this window until you publish or drop it. This Mac publishes it as sandcastle/<branch>; the box never gets credentials.",

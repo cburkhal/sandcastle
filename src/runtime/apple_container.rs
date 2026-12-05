@@ -12,8 +12,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 use super::{BoxSpec, BoxState, BoxStatus, ExecOutput, Mount, Network, NetworkInfo, SandboxRuntime};
+use crate::setup::{Fix, Requirement};
 
 const BIN: &str = "container";
+/// Where the signed installer is published. Not in Homebrew.
+const RELEASES: &str = "https://github.com/apple/container/releases";
 
 pub struct AppleContainer;
 
@@ -166,6 +169,22 @@ fn parse_network(json: &str) -> Result<NetworkInfo> {
 }
 
 impl SandboxRuntime for AppleContainer {
+    fn requirements(&self) -> Vec<Requirement> {
+        const TITLE: &str = "Apple container installed";
+        match call(&strings(&["--version"]), None) {
+            Ok(output) if output.status.success() => {
+                vec![Requirement::met(TITLE, String::from_utf8_lossy(&output.stdout).trim().to_string())]
+            }
+            _ => vec![Requirement::missing(
+                TITLE,
+                "Apple's tool that runs each box in its own VM. Download the signed installer \
+                 (container-<version>-installer-signed.pkg) from its releases page and open it. \
+                 It asks for an admin password.",
+                vec![Fix::Link(RELEASES.into())],
+            )],
+        }
+    }
+
     fn ensure_started(&self) -> Result<()> {
         // `container system status` exits non-zero while the services are down.
         if call(&strings(&["system", "status"]), None)?.status.success() {
@@ -202,6 +221,11 @@ impl SandboxRuntime for AppleContainer {
     fn image_digest(&self, tag: &str) -> Result<Option<String>> {
         let output = call(&strings(&["image", "inspect", tag]), None)?;
         if !output.status.success() {
+            // With the services down every lookup fails: that says nothing
+            // about the image (after a reboot, for example).
+            if !call(&strings(&["system", "status"]), None)?.status.success() {
+                bail!("the container services are not running");
+            }
             return Ok(None);
         }
         let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
