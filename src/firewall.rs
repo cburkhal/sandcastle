@@ -50,15 +50,30 @@ fn sudo(reason: &str, why: &str, askpass: Option<&std::path::Path>) -> Command {
 
 /// Add the anchor line to `/etc/pf.conf` and load it. Keeps a backup and
 /// restores it if pf rejects the new file.
-pub fn install_anchor(prompt: Prompt) -> Result<()> {
+pub fn install_anchor() -> Result<()> {
     if anchor_configured()? {
         return Ok(());
     }
-    // The file is checked with `pfctl -n` before it replaces the live rules.
-    // The first line tells sandcastle that sudo let the script run.
-    let script = format!(
-        r#"echo running
-set -e
+    let status = sudo(
+        &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
+        "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
+        None,
+    )
+    .args(["/bin/sh", "-c", &anchor_script()])
+    .status()?;
+    if !status.success() {
+        bail!("could not add the anchor line to {PF_CONF}");
+    }
+    println!("Added `{ANCHOR_LINE}` to {PF_CONF}.");
+    Ok(())
+}
+
+/// The root script that adds the anchor line. The file is checked with
+/// `pfctl -n` before it replaces the live rules; on failure the backup is
+/// restored. Prints nothing on stdout (the helper's channel).
+fn anchor_script() -> String {
+    format!(
+        r#"set -e
 cp {PF_CONF} {PF_CONF}.sandcastle-backup
 printf '\n# sandcastle: rules for each running box are loaded below this anchor.\n%s\n' '{ANCHOR_LINE}' >> {PF_CONF}
 if ! pfctl -nf {PF_CONF} 2>/dev/null; then
@@ -66,40 +81,8 @@ if ! pfctl -nf {PF_CONF} 2>/dev/null; then
   echo "pf rejected the new {PF_CONF}; the old file was restored" >&2
   exit 1
 fi
-pfctl -f {PF_CONF} 2>/dev/null"#
-    );
-    let command = |askpass| {
-        let mut command = sudo(
-            &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
-            "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
-            askpass,
-        );
-        command.args(["/bin/sh", "-c", &script]);
-        command
-    };
-    let succeeded = match prompt {
-        Prompt::Terminal => run_marked(command(None))?.unwrap_or(false),
-        // As in `Firewall::start`: Touch ID first, the password dialog second.
-        Prompt::Askpass(program) => match run_marked(command(None))? {
-            Some(succeeded) => succeeded,
-            None => run_marked(command(Some(program)))?
-                .ok_or_else(|| anyhow!("sudo did not run (wrong password, cancelled, or no admin rights?)"))?,
-        },
-    };
-    if !succeeded {
-        bail!("could not add the anchor line to {PF_CONF}");
-    }
-    println!("Added `{ANCHOR_LINE}` to {PF_CONF}.");
-    Ok(())
-}
-
-/// Run a script that prints `running` first. `None`: sudo refused and the
-/// script never ran; otherwise whether it succeeded.
-fn run_marked(mut command: Command) -> Result<Option<bool>> {
-    // stderr stays visible on a terminal: sudo and pfctl explain failures there.
-    let output = command.stdout(Stdio::piped()).stderr(Stdio::inherit()).output().context("could not start sudo")?;
-    let ran = String::from_utf8_lossy(&output.stdout).lines().next() == Some("running");
-    Ok(ran.then_some(output.status.success()))
+pfctl -f {PF_CONF} >/dev/null 2>&1"#
+    )
 }
 
 /// The rules for one box, by bridge interface so that IPv6 is covered too.
@@ -166,6 +149,8 @@ pub struct Firewall {
 const HELPER: &str = r#"trap '' INT TERM HUP
 blocked="$1/sandcastle-pf-blocked"
 tokens="$1/sandcastle-pf-tokens"
+# $2, if given, adds the anchor line to /etc/pf.conf first: one prompt for both.
+if [ -n "$2" ] && ! sh -c "$2" >/dev/null 2>&1 </dev/null; then echo anchor-failed; exit 0; fi
 if pfctl -sr 2>/dev/null </dev/null | grep -q '^anchor "sandcastle/\*"'; then echo ready; else echo no-anchor; exit 0; fi
 token=$(pfctl -E 2>&1 </dev/null | awk '/Token/{print $NF}')
 boxes=""
@@ -229,20 +214,30 @@ enum Started {
     Ready(Firewall),
     /// The helper ran as root and found pf without sandcastle's anchor.
     NoAnchor,
+    /// The helper could not add the anchor line to /etc/pf.conf.
+    AnchorFailed,
     /// `sudo` did not run the helper: no or wrong authentication.
     Refused,
 }
 
 impl Firewall {
-    /// Start the helper. This is where the sudo prompt appears.
-    pub fn start(prompt: Prompt) -> Result<Self> {
+    /// Start the helper. This is where the sudo prompt appears. With
+    /// `add_anchor` the helper first adds sandcastle's line to /etc/pf.conf,
+    /// so a missing line costs no second prompt.
+    pub fn start(prompt: Prompt, add_anchor: bool) -> Result<Self> {
+        let reason = if add_anchor {
+            format!("add one line to {PF_CONF} (once), then load firewall (pf) rules for each box and remove them when it stops")
+        } else {
+            "load firewall (pf) rules for each box, and remove them when it stops".to_string()
+        };
+        let script = if add_anchor { anchor_script() } else { String::new() };
         let command = |askpass| {
             let mut command = sudo(
-                "load firewall (pf) rules for each box, and remove them when it stops",
+                &reason,
                 "a box may reach only sandcastle's relay on this Mac, and only this Mac may reach the box",
                 askpass,
             );
-            command.args(["/bin/sh", "-c", HELPER, "sandcastle-firewall", HELPER_STATE_DIR]);
+            command.args(["/bin/sh", "-c", HELPER, "sandcastle-firewall", HELPER_STATE_DIR, &script]);
             command
         };
         let started = match prompt {
@@ -266,6 +261,9 @@ impl Firewall {
             Started::NoAnchor => bail!(
                 "pf does not have sandcastle's anchor loaded. Run `sandcastle init` (a macOS update may have reset {PF_CONF})"
             ),
+            Started::AnchorFailed => bail!(
+                "could not add sandcastle's line to {PF_CONF}: pf rejected it, and the old file was restored ({PF_CONF}.sandcastle-backup)"
+            ),
             Started::Refused => bail!("sudo did not start the firewall helper (wrong password, cancelled, or no admin rights?)"),
         }
     }
@@ -284,9 +282,16 @@ impl Firewall {
             "ready" => Ok(Started::Ready(Firewall { child, input, output })),
             other => {
                 let no_anchor = other == "no-anchor";
+                let anchor_failed = other == "anchor-failed";
                 drop(input);
                 let _ = child.wait();
-                Ok(if no_anchor { Started::NoAnchor } else { Started::Refused })
+                Ok(if no_anchor {
+                    Started::NoAnchor
+                } else if anchor_failed {
+                    Started::AnchorFailed
+                } else {
+                    Started::Refused
+                })
             }
         }
     }
@@ -353,18 +358,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_marked_script_tells_refused_from_failed() {
-        let run = |script: &str| run_marked({
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", script]);
-            command
-        }).unwrap();
-        assert_eq!(run("echo running; exit 0"), Some(true));
-        assert_eq!(run("echo running; exit 1"), Some(false));
-        assert_eq!(run("exit 1"), None, "sudo refused: the script never printed its marker");
-    }
-
-    #[test]
     fn anchor_line_is_recognised_exactly() {
         assert!(has_anchor_line("anchor \"com.apple/*\"\n  anchor \"sandcastle/*\"  \n"));
         assert!(!has_anchor_line("anchor \"com.apple/*\"\n# anchor \"sandcastle/*\"\n"));
@@ -415,6 +408,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sandcastle-fw-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn helper_adds_the_anchor_line_first_and_reports_when_that_fails() {
+        let dir = test_dir("anchor");
+        drop(fake_helper(&dir)); // writes the fake pfctl
+        let spawn = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", HELPER, "sandcastle-firewall"]).arg(&dir).arg(script);
+            command.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+            Firewall::spawn(command).unwrap()
+        };
+        let added = dir.join("added");
+        match spawn(&format!("echo noise; touch {}", added.display())) {
+            Started::Ready(firewall) => drop(firewall),
+            _ => panic!("the helper should be ready after adding the line"),
+        }
+        assert!(added.exists(), "the script ran before the helper said ready");
+        assert!(matches!(spawn("exit 1"), Started::AnchorFailed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

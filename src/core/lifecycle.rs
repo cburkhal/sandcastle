@@ -26,7 +26,7 @@ pub fn init(cx: &App, with_firewall: bool) -> Result<()> {
     }
     config::load(cx.home)?;
     if with_firewall {
-        firewall::install_anchor(firewall::Prompt::Terminal)?;
+        firewall::install_anchor()?;
     }
     build_image(cx)?;
     Ok(())

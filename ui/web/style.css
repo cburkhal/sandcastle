@@ -61,7 +61,7 @@ form { max-width: 460px; }
 form div { display: flex; flex-direction: column; gap: 6px; }
 label { font-weight: 500; }
 
-button, input, textarea {
+button, input, textarea, select {
   min-height: 44px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--ground); color: var(--text); font: inherit;
 }
@@ -120,6 +120,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   background: var(--ground); overflow-wrap: anywhere; user-select: all;
 }
 #requirements .fix button { min-height: 36px; padding: 0 12px; font-size: 13px; }
+#requirements .fix.installer { flex-direction: column; align-items: flex-start; }
+#requirements .fix.installer .mono { flex: none; padding: 0; border: 0; background: none; user-select: text; }
+#requirements .fix.installer .hint { color: var(--muted); }
+/* The Bitwarden login form inside its setup step. */
+#requirements form.login { flex: 1; max-width: 520px; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+#requirements form.login input, #requirements form.login select { width: 100%; }
+#requirements form.login .pair { flex-direction: row; gap: 12px; }
+#requirements form.login .pair > div { flex: 1; }
+#requirements form.login .segments { flex-direction: row; gap: 0; }
+#requirements form.login .segments button { min-height: 36px; font-size: 13px; }
+#requirements form.login button.primary { align-self: flex-start; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .problem { font-size: 12px; color: var(--error); }
 .warning { padding: 8px 10px; border: 1px solid var(--wait-line); border-radius: 6px; background: var(--wait-ground); color: var(--wait); font-size: 12px; font-weight: 600; }

@@ -8,7 +8,7 @@
 
 use std::sync::Mutex;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 
 use super::config::{self, Config};
 use super::lifecycle::App;
@@ -63,11 +63,11 @@ impl Session {
 
         let firewall = match sudo {
             Some(prompt) => {
-                if !firewall::anchor_configured()? {
-                    bail!("{} lacks sandcastle's anchor line; run `sandcastle init`", firewall::PF_CONF);
-                }
+                // A missing line (first run, or removed by a macOS update) is
+                // added by the helper under the same prompt.
+                let add_anchor = !firewall::anchor_configured()?;
                 progress(Step::Sudo);
-                let mut firewall = Firewall::start(prompt)?;
+                let mut firewall = Firewall::start(prompt, add_anchor)?;
                 // Boxes an earlier, crashed run left blocked: once a box is
                 // gone its rules can go. A box that still runs stays blocked.
                 for name in firewall.blocked()? {

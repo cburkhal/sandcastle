@@ -273,8 +273,34 @@ function fixRow(fix) {
       setTimeout(() => { copy.textContent = "Copy"; }, 2000);
     }));
     copy.setAttribute("aria-label", `Copy ${fix.value}`);
-    const terminal = plainButton("Open Terminal", () => quick("Could not open Terminal", () => invoke("open_terminal")));
+    // Copies as well, so pasting is all that is left.
+    const terminal = plainButton("Copy and open Terminal", () => quick("Could not open Terminal", async () => {
+      await invoke("copy_command", { command: fix.value });
+      await invoke("open_terminal");
+    }));
     row.append(code, copy, terminal);
+  } else if (fix.kind === "installer") {
+    row.classList.add("installer");
+    const where = document.createElement("p");
+    where.className = "hint";
+    where.append("Downloads from ");
+    const url = document.createElement("span");
+    url.className = "mono";
+    url.textContent = fix.value.url;
+    where.append(url, " and checks SHA-256 ");
+    const sum = document.createElement("span");
+    sum.className = "mono";
+    sum.textContent = fix.value.sha256;
+    where.append(sum, ".");
+    const install = plainButton("Download and install", () => run(
+      { busy: "Downloading Apple container (about 170 MB) and checking it.", failed: "Could not download Apple container", kind: "installer" },
+      async () => {
+        await invoke("download_installer", { url: fix.value.url });
+        addNotices(["macOS Installer is open. Finish it there; the setup list updates by itself."]);
+      },
+    ));
+    install.className = "primary";
+    row.append(install, where);
   } else if (fix.kind === "link") {
     const url = document.createElement("span");
     url.className = "mono";
@@ -291,15 +317,118 @@ function fixRow(fix) {
       await invoke("build_image");
       await refresh();
     })));
-  } else if (fix.kind === "run" && fix.value === "add_firewall_line") {
-    const add = plainButton("Add the line", () => run(
-      { busy: "Waiting for Touch ID or your macOS password.", failed: "Could not add the firewall line", kind: "firewall" },
-      () => invoke("add_firewall_line"),
-    ));
-    add.className = "primary";
-    row.append(add);
+  } else if (fix.kind === "run" && fix.value === "secrets_login") {
+    row.append(loginForm());
   }
   return row;
+}
+
+// The Bitwarden login form. Built once and moved into the list on each
+// redraw, so what is typed survives a refresh.
+let login = null;
+
+function loginForm() {
+  if (login) return login.form;
+  const make = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+  const field = (label, input, hint) => {
+    const wrap = make("div");
+    const id = `login-${label.toLowerCase().replace(/[^a-z]+/g, "-")}`;
+    input.id = id;
+    wrap.append(make("label", { textContent: label, htmlFor: id }), input);
+    if (hint) wrap.append(make("p", { className: "hint", textContent: hint }));
+    return wrap;
+  };
+  const segments = (label, options, onPick) => {
+    const group = make("div", { className: "segments" });
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", label);
+    const buttons = options.map(([value, text]) => {
+      const b = make("button", { type: "button", textContent: text });
+      b.dataset.value = value;
+      b.addEventListener("click", () => pick(value));
+      return b;
+    });
+    const pick = (value) => {
+      for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.value === value));
+      onPick(value);
+    };
+    group.append(...buttons);
+    return { group, pick };
+  };
+
+  const form = make("form", { className: "login", noValidate: true });
+  const serverUrl = make("input", { autocomplete: "off", spellcheck: false, placeholder: "https://<bitwarden-host>" });
+  const selfHosted = field("Server URL", serverUrl);
+  let server = "https://vault.bitwarden.com";
+  const servers = segments("Bitwarden server", [
+    ["https://vault.bitwarden.com", "bitwarden.com (US)"],
+    ["https://vault.bitwarden.eu", "bitwarden.eu (EU)"],
+    ["self", "Self-hosted"],
+  ], (value) => { server = value; selfHosted.hidden = value !== "self"; });
+
+  let kind = "password";
+  const email = make("input", { type: "email", autocomplete: "username", spellcheck: false });
+  const password = make("input", { type: "password", autocomplete: "off" });
+  const method = make("select");
+  for (const [value, text] of [["0", "Authenticator app"], ["1", "Email"], ["3", "YubiKey"]]) method.append(make("option", { value, textContent: text }));
+  const code = make("input", { autocomplete: "one-time-code", spellcheck: false, inputMode: "numeric" });
+  const codeRow = make("div", { className: "pair" });
+  codeRow.append(field("Two-step method", method), field("Code", code));
+  const codeHint = make("p", { className: "warning", textContent:
+    "Bitwarden asks for a code: from your authenticator app, or the one it just emailed you. "
+    + "If the email says new-device verification, log in with an API key instead: the Bitwarden CLI takes that code only in a terminal." });
+  const codeBlock = make("div");
+  codeBlock.append(codeRow, codeHint);
+  codeBlock.hidden = true;
+  const withPassword = make("div");
+  withPassword.append(field("Email", email), field("Master password", password, "Sent to the Bitwarden CLI once and not kept."), codeBlock);
+
+  const clientId = make("input", { autocomplete: "off", spellcheck: false, placeholder: "user.…" });
+  const clientSecret = make("input", { type: "password", autocomplete: "off" });
+  const withKey = make("div");
+  withKey.append(field("client_id", clientId), field("client_secret", clientSecret,
+    "From the Bitwarden web vault: Settings, Security, Keys, View API key. Needs no two-step code."));
+  withKey.hidden = true;
+  const kinds = segments("How to log in", [["password", "Email and password"], ["api_key", "API key"]], (value) => {
+    kind = value;
+    withPassword.hidden = value !== "password";
+    withKey.hidden = value !== "api_key";
+  });
+
+  const submit = make("button", { type: "submit", className: "primary", textContent: "Log in" });
+  form.append(field("Server", servers.group), selfHosted, kinds.group, withPassword, withKey, submit);
+  servers.pick(server);
+  kinds.pick(kind);
+  // Start from the server the CLI is set to.
+  invoke("secrets_server").then((current) => {
+    if (current === "https://vault.bitwarden.com" || current === "https://vault.bitwarden.eu") servers.pick(current);
+    else { serverUrl.value = current; servers.pick("self"); }
+  }).catch(() => {});
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const target = server === "self" ? serverUrl.value.trim() : server;
+    const loginForm = kind === "password"
+      ? { kind, email: email.value, password: password.value, method: Number(method.value), code: codeBlock.hidden ? null : code.value }
+      : { kind, client_id: clientId.value, client_secret: clientSecret.value };
+    let outcome = null;
+    const ok = await run({ busy: "Logging in to Bitwarden.", failed: "Could not log in to Bitwarden", kind: "login" },
+      async () => { outcome = await invoke("secrets_login", { server: target, form: loginForm }); });
+    if (!ok) return;
+    if (outcome === "code_required") {
+      codeBlock.hidden = false;
+      code.value = "";
+      code.focus();
+      return;
+    }
+    password.value = "";
+    clientSecret.value = "";
+    code.value = "";
+    addNotices(["The Bitwarden CLI is logged in. Your vault stays locked until you unlock sandcastle."]);
+    await run({ busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" }, () => invoke("check_again"));
+  });
+  login = { form };
+  return form;
 }
 
 // Host names as the app saves them: trimmed, lower case, no empty lines.

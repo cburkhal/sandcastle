@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, bail, Context, Result};
 
 use super::{Secret, SecretStore};
-use crate::setup::{self, Fix, Requirement};
+use crate::setup::{self, Action, Fix, Requirement};
 
 const BIN: &str = "bw";
 /// Keychain entries for a Bitwarden personal API key (see README.md).
@@ -103,6 +103,94 @@ fn keychain(service: &str) -> Option<Secret> {
     (output.status.success() && !value.is_empty()).then(|| Secret::new(value))
 }
 
+/// The vault servers a front end can offer by name. Anything else is a
+/// self-hosted server's own URL.
+pub const SERVER_US: &str = "https://vault.bitwarden.com";
+pub const SERVER_EU: &str = "https://vault.bitwarden.eu";
+
+/// How a front end without a terminal logs the CLI in.
+pub enum Login {
+    /// Email and master password, with a two-step code once the server asks
+    /// for one. `method` is Bitwarden's number: 0 authenticator app, 1 email,
+    /// 3 YubiKey.
+    Password { email: String, password: Secret, two_step: Option<(u8, String)> },
+    /// A personal API key: no two-step code and no new-device check.
+    ApiKey { client_id: String, client_secret: Secret },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginOutcome {
+    LoggedIn,
+    /// The server wants a code: a two-step code, or a new-device code sent
+    /// by email. The CLI takes only the first one without a terminal.
+    CodeRequired,
+}
+
+impl Bitwarden {
+    /// The vault server the CLI talks to; `bw status` reports none for the
+    /// default (bitwarden.com).
+    pub fn server(&self) -> Result<String> {
+        let output = Command::new(BIN).arg("status").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("unexpected `bw status` output")?;
+        Ok(value["serverUrl"].as_str().filter(|url| !url.is_empty()).unwrap_or(SERVER_US).to_string())
+    }
+
+    /// Log the CLI in without a terminal: point it at `server`, then log in.
+    /// Only possible while logged out, which is when a front end offers it.
+    pub fn log_in(&self, server: &str, login: Login) -> Result<LoginOutcome> {
+        if !server.starts_with("https://") {
+            bail!("the Bitwarden server URL must start with https://");
+        }
+        // `bw config server` reports nothing useful on success; it fails
+        // while logged in.
+        let configured = Command::new(BIN)
+            .args(["config", "server", server])
+            .env("BW_NOINTERACTION", "true")
+            .stdin(Stdio::null())
+            .output()?;
+        if !configured.status.success() {
+            bail!("could not set the Bitwarden server: {}", String::from_utf8_lossy(&configured.stderr).trim());
+        }
+        let mut command = Command::new(BIN);
+        // Fails with a message instead of waiting for a prompt nobody sees.
+        command.env("BW_NOINTERACTION", "true").stdin(Stdio::null());
+        match &login {
+            Login::Password { email, password, two_step } => {
+                if email.trim().is_empty() || email.contains(char::is_whitespace) {
+                    bail!("enter the email address of your Bitwarden account");
+                }
+                // The password by environment, not by argument: arguments show up in `ps`.
+                command.args(["login", email.trim(), "--passwordenv", PASSWORD_ENV]).env(PASSWORD_ENV, password.expose());
+                if let Some((method, code)) = two_step {
+                    command.args(["--method", &method.to_string(), "--code", code.trim()]);
+                }
+            }
+            Login::ApiKey { client_id, client_secret } => {
+                command
+                    .args(["login", "--apikey"])
+                    .env("BW_CLIENTID", client_id.trim())
+                    .env("BW_CLIENTSECRET", client_secret.expose());
+            }
+        }
+        let output = command.output()?;
+        if output.status.success() {
+            return Ok(LoginOutcome::LoggedIn);
+        }
+        login_failure(&String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr))
+    }
+}
+
+/// What a failed `bw login` said. Its messages hold no secrets.
+fn login_failure(stdout: &str, stderr: &str) -> Result<LoginOutcome> {
+    let said = format!("{} {}", stdout.trim(), stderr.trim());
+    if said.contains("Code is required.") {
+        return Ok(LoginOutcome::CodeRequired);
+    }
+    let said = said.trim();
+    bail!("Bitwarden login failed: {}", if said.is_empty() { "no reason given" } else { said })
+}
+
 fn parse_status(json: &str) -> Result<String> {
     let value: serde_json::Value = serde_json::from_str(json).context("unexpected `bw status` output")?;
     value["status"].as_str().map(str::to_string).ok_or_else(|| anyhow!("`bw status` reports no status"))
@@ -186,10 +274,9 @@ impl SecretStore for Bitwarden {
                     Requirement::missing(
                         "secrets-login",
                         LOGGED_IN,
-                        "Needed once on this Mac: it downloads your vault, still encrypted, and asks for your email, \
-                         master password and second factor. If your vault is not on bitwarden.com (EU cloud or \
-                         self-hosted), first run: bw config server https://<bitwarden-host>",
-                        vec![Fix::Command("bw login".into())],
+                        "Needed once on this Mac: the Bitwarden CLI downloads your vault, still encrypted. \
+                         Your vault stays locked until you unlock sandcastle.",
+                        vec![Fix::Run(Action::SecretsLogin)],
                     )
                 }
             }
@@ -238,6 +325,14 @@ mod tests {
         assert!(parse_path("item").is_err());
         assert!(parse_path("/password").is_err());
         assert!(parse_path("item/totp").is_err());
+    }
+
+    #[test]
+    fn a_missing_code_is_told_apart_from_other_failures() {
+        assert_eq!(login_failure("", "Code is required.").unwrap(), LoginOutcome::CodeRequired);
+        let error = login_failure("Username or password is incorrect. Try again.", "").unwrap_err().to_string();
+        assert!(error.contains("Username or password is incorrect"), "{error}");
+        assert!(login_failure("", "").unwrap_err().to_string().contains("no reason given"));
     }
 
     #[test]

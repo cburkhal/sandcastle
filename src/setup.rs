@@ -28,6 +28,9 @@ pub enum Fix {
     Command(String),
     /// A web page to open, for downloads that are not a terminal command.
     Link(String),
+    /// A signed installer package the front end downloads, checks against
+    /// `sha256` and hands to macOS Installer, which asks the user.
+    Installer { url: String, sha256: String },
     /// Open sandcastle's config file in a text editor.
     EditConfig,
     /// Open the front end's settings view.
@@ -41,8 +44,8 @@ pub enum Fix {
 pub enum Action {
     /// Build the box image (no root).
     BuildImage,
-    /// Add sandcastle's anchor line to /etc/pf.conf (asks for root).
-    AddFirewallLine,
+    /// Log the secrets store's tool in, in the front end's own form.
+    SecretsLogin,
 }
 
 impl Requirement {

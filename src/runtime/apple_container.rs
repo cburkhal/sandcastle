@@ -15,8 +15,12 @@ use super::{BoxSpec, BoxState, BoxStatus, ExecOutput, Mount, Network, NetworkInf
 use crate::setup::{Fix, Requirement};
 
 const BIN: &str = "container";
-/// Where the signed installer is published. Not in Homebrew.
-const RELEASES: &str = "https://github.com/apple/container/releases";
+/// The release sandcastle is tested with, offered as a download when
+/// `container` is missing. Not in Homebrew. The checksum is of the signed
+/// installer as published on GitHub; update both together.
+// renovate: datasource=github-releases depName=apple/container
+const TESTED_VERSION: &str = "1.7.1";
+const INSTALLER_SHA256: &str = "b6739caf3d47ca53a78f1a7edf32521420a75c7941838c3cefa75f30b80f5a97";
 
 pub struct AppleContainer;
 
@@ -178,10 +182,17 @@ impl SandboxRuntime for AppleContainer {
             _ => vec![Requirement::missing(
                 "runtime",
                 TITLE,
-                "Apple's tool that runs each box in its own VM. Download the signed installer \
-                 (container-<version>-installer-signed.pkg) from its releases page and open it. \
-                 It asks for an admin password.",
-                vec![Fix::Link(RELEASES.into())],
+                format!(
+                    "Apple's tool that runs each box in its own VM. sandcastle downloads Apple's signed installer \
+                     for version {TESTED_VERSION}, the one it is tested with, checks its SHA-256 and opens it. \
+                     macOS Installer then asks for an admin password."
+                ),
+                vec![Fix::Installer {
+                    url: format!(
+                        "https://github.com/apple/container/releases/download/{TESTED_VERSION}/container-{TESTED_VERSION}-installer-signed.pkg"
+                    ),
+                    sha256: INSTALLER_SHA256.into(),
+                }],
             )],
         }
     }

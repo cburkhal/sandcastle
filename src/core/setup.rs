@@ -61,16 +61,16 @@ fn own(config: &Result<Config>, config_path: &Path, anchor: Option<bool>, image:
     match anchor {
         None => {}
         Some(true) => list.push(Requirement::met("firewall", FIREWALL, "In place.")),
-        Some(false) => list.push(Requirement::missing(
+        // Not a blocker: unlocking adds it under the admin prompt it asks
+        // for anyway (`Firewall::start`).
+        Some(false) => list.push(Requirement::met(
             "firewall",
             FIREWALL,
             format!(
-                "One line in {} gives sandcastle a place for each box's firewall rules; it allows or blocks nothing \
-                 by itself. macOS asks for Touch ID or your password. A macOS update may remove the line; add it \
-                 again the same way.",
+                "Not yet; added when you unlock, under the same Touch ID or password. One line in {} gives \
+                 sandcastle a place for the firewall rules of each box; it allows or blocks nothing by itself.",
                 firewall::PF_CONF
             ),
-            vec![Fix::Run(Action::AddFirewallLine)],
         )),
     }
 
@@ -127,7 +127,8 @@ mod tests {
     fn the_fresh_default_config_offers_the_app_actions() {
         let list = run(config::DEFAULT_CONFIG, Some(false), ImageState::Missing);
         assert!(step(&list, "config").met, "the default config parses");
-        assert_eq!(step(&list, "firewall").fixes, [Fix::Run(Action::AddFirewallLine)]);
+        assert!(step(&list, "firewall").met, "unlocking adds the line");
+        assert!(step(&list, "firewall").detail.contains("added when you unlock"));
         assert_eq!(step(&list, "image").fixes, [Fix::Run(Action::BuildImage)]);
         assert_eq!(step(&list, "llm").fixes, [Fix::Settings]);
     }

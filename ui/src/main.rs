@@ -23,7 +23,7 @@ use sandcastle::core::{config, git, push, state};
 use sandcastle::firewall::Prompt;
 use sandcastle::runtime::apple_container::AppleContainer;
 use sandcastle::runtime::BoxState;
-use sandcastle::secrets::bitwarden::Bitwarden;
+use sandcastle::secrets::bitwarden::{Bitwarden, Login, LoginOutcome};
 use sandcastle::secrets::Secret;
 use sandcastle::core::config::Settings;
 use sandcastle::setup::{self, Action, Fix, Requirement};
@@ -37,8 +37,10 @@ static AGENT: OpenCode = OpenCode;
 const ASKPASS_UNLOCK: &str = "sandcastle needs your macOS login password (sudo) to load firewall rules. \
 A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box.";
 /// What the password dialog says when adding the firewall line.
-const ASKPASS_ANCHOR: &str = "sandcastle needs your macOS login password (sudo) to add one line to /etc/pf.conf. \
-It gives sandcastle a place for the firewall rules of each box and allows or blocks nothing by itself.";
+/// The same when unlocking also adds the line to /etc/pf.conf (first run,
+/// or after a macOS update removed it).
+const ASKPASS_UNLOCK_FIRST: &str = "sandcastle needs your macOS login password (sudo) to add one line to /etc/pf.conf \
+and load firewall rules. A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box.";
 
 /// Write the program `sudo -A` runs when Touch ID is not set up for sudo or
 /// was cancelled. `message` is one of the fixed texts above: no quotes.
@@ -145,6 +147,16 @@ impl Inner {
             .lock()
             .map(|cached| cached.as_ref().is_some_and(|(_, list)| list.iter().any(|r| r.fixes.contains(fix))))
             .unwrap_or(false)
+    }
+
+    /// The checksum of an installer the setup list offers at `url`.
+    fn offered_installer(&self, url: &str) -> Option<String> {
+        let cached = self.requirements.lock().ok()?;
+        let (_, list) = cached.as_ref()?;
+        list.iter().flat_map(|r| &r.fixes).find_map(|fix| match fix {
+            Fix::Installer { url: offered, sha256 } if offered == url => Some(sha256.clone()),
+            _ => None,
+        })
     }
 
     fn image_job(&self) -> ImageJob {
@@ -331,21 +343,82 @@ fn build_image(inner: Shared<'_>) {
     inner.start_image_job();
 }
 
-/// Add sandcastle's line to /etc/pf.conf: Touch ID, or a password dialog.
+/// Download a signed installer from the setup list, check its checksum and
+/// hand it to macOS Installer, which shows what it installs and asks for an
+/// admin password. sandcastle itself installs nothing.
 #[tauri::command]
-async fn add_firewall_line(inner: Shared<'_>) -> Result<(), String> {
-    if !inner.firewall {
-        return Err("started with --no-firewall; no firewall line is needed".into());
-    }
-    let worker = Arc::clone(&inner);
-    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
-        let askpass = write_askpass(&worker.home, "askpass-anchor.sh", ASKPASS_ANCHOR)?;
-        sandcastle::firewall::install_anchor(Prompt::Askpass(&askpass))
+async fn download_installer(inner: Shared<'_>, url: String) -> Result<(), String> {
+    let sha256 = inner
+        .offered_installer(&url)
+        .ok_or("this installer is not part of the setup list")?;
+    let folder = state::dir(&inner.home).join("downloads");
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+        use anyhow::{bail, Context};
+        let name = url.rsplit('/').next().filter(|name| name.ends_with(".pkg")).context("not a .pkg URL")?;
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join(name);
+        // macOS's own curl: follows GitHub's redirect, fails on HTTP errors.
+        let fetched = std::process::Command::new("/usr/bin/curl")
+            .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--output"])
+            .arg(&file)
+            .arg(&url)
+            .output()
+            .context("could not start curl")?;
+        if !fetched.status.success() {
+            bail!("the download failed: {}", String::from_utf8_lossy(&fetched.stderr).trim());
+        }
+        let summed = std::process::Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&file).output()?;
+        let found = String::from_utf8_lossy(&summed.stdout).split_whitespace().next().unwrap_or_default().to_string();
+        if found != sha256 {
+            let _ = std::fs::remove_file(&file);
+            bail!("the download does not match the expected SHA-256 and was deleted (expected {sha256}, got {found})");
+        }
+        let opened = std::process::Command::new("open").arg(&file).status()?;
+        if !opened.success() {
+            bail!("could not open {}", file.display());
+        }
+        Ok(())
     })
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .map_err(text)
+}
+
+/// The Bitwarden server the CLI talks to, for the login form.
+#[tauri::command]
+async fn secrets_server() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| Bitwarden::new().server()).await.map_err(|error| error.to_string())?.map_err(text)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LoginForm {
+    Password { email: String, password: String, method: Option<u8>, code: Option<String> },
+    ApiKey { client_id: String, client_secret: String },
+}
+
+/// Log the Bitwarden CLI in from the window. Returns "logged_in", or
+/// "code_required" when the server asks for a code first. The password and
+/// client secret go to `bw` once and are not kept.
+#[tauri::command]
+async fn secrets_login(inner: Shared<'_>, server: String, form: LoginForm) -> Result<&'static str, String> {
+    let login = match form {
+        LoginForm::Password { email, password, method, code } => Login::Password {
+            email,
+            password: Secret::new(password),
+            two_step: code.filter(|code| !code.trim().is_empty()).map(|code| (method.unwrap_or(0), code)),
+        },
+        LoginForm::ApiKey { client_id, client_secret } => Login::ApiKey { client_id, client_secret: Secret::new(client_secret) },
+    };
+    let outcome = tauri::async_runtime::spawn_blocking(move || Bitwarden::new().log_in(&server, login))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(text)?;
     inner.forget_requirements();
-    result.map_err(text)
+    Ok(match outcome {
+        LoginOutcome::LoggedIn => "logged_in",
+        LoginOutcome::CodeRequired => "code_required",
+    })
 }
 
 /// The values the settings view edits.
@@ -453,7 +526,8 @@ async fn unlock(inner: Shared<'_>, password: Option<String>) -> Result<(), Strin
             Some(password) if !password.is_empty() => Bitwarden::with_password(Secret::new(password)),
             _ => Bitwarden::new(),
         };
-        let askpass = if inner.firewall { Some(write_askpass(&inner.home, "askpass.sh", ASKPASS_UNLOCK)?) } else { None };
+        let message = if sandcastle::firewall::anchor_configured().unwrap_or(false) { ASKPASS_UNLOCK } else { ASKPASS_UNLOCK_FIRST };
+        let askpass = if inner.firewall { Some(write_askpass(&inner.home, "askpass.sh", message)?) } else { None };
         let prompt = askpass.as_deref().map(Prompt::Askpass);
         Session::open(&cx, &mut store, prompt, &|step| {
             let number = match step {
@@ -623,7 +697,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, build_image, add_firewall_line, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {
@@ -640,7 +714,7 @@ mod tests {
     #[test]
     fn askpass_scripts_are_shell_that_shows_the_fixed_text() {
         let home = std::env::temp_dir().join(format!("sandcastle-askpass-{}", std::process::id()));
-        for message in [super::ASKPASS_UNLOCK, super::ASKPASS_ANCHOR] {
+        for message in [super::ASKPASS_UNLOCK, super::ASKPASS_UNLOCK_FIRST] {
             assert!(!message.contains(['"', '\'', '\\']), "the text is pasted into quotes");
             let path = super::write_askpass(&home, "askpass.sh", message).unwrap();
             let script = std::fs::read_to_string(&path).unwrap();
