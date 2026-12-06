@@ -63,8 +63,10 @@ pub struct Plan {
     /// The vendor the box uses, checked against the config; `None` for an
     /// agent that brings its own model access.
     vendor: Option<String>,
-    /// The host repo's `.git` directory; `None` for a folder that is not a repo.
-    source: Option<PathBuf>,
+    /// The host repos the box clones: the folder, or the repos directly in it.
+    sources: Vec<git::Source>,
+    /// Repos in the folder that are left out, and why.
+    notes: Vec<String>,
     name: String,
     image_tag: String,
     image_digest: String,
@@ -77,7 +79,7 @@ pub struct Plan {
 /// only one there is.
 pub fn plan(cx: &App, path: &Path, vendor: Option<&str>, agent: Option<&str>) -> Result<Plan> {
     let repo = state::box_root(path)?;
-    let source = if state::is_repo(&repo) { Some(git::source_dir(&repo)?) } else { None };
+    let (sources, notes) = git::sources(&repo)?;
     let name = state::box_name(&repo);
     let record = state::load(cx.home, &name)?;
     let kind = choose_agent(agent, record.as_ref().and_then(|record| record.agent.as_deref()), cx.default_agent().kind())?;
@@ -103,7 +105,15 @@ pub fn plan(cx: &App, path: &Path, vendor: Option<&str>, agent: Option<&str>) ->
         Some(digest) => digest,
         None => lifecycle::build_image(cx, agent)?,
     };
-    Ok(Plan { repo, agent: kind, vendor, source, name, image_tag: image.tag, image_digest })
+    Ok(Plan { repo, agent: kind, vendor, sources, notes, name, image_tag: image.tag, image_digest })
+}
+
+impl Plan {
+    /// Repos in the box's folder that it leaves out, each with the reason,
+    /// for the owner to see before the box starts.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
 }
 
 /// The agent for a box: its own if it has one (it cannot change, its home
@@ -152,6 +162,10 @@ pub fn allowed_hosts(global: &[String], extra: &[String]) -> Vec<String> {
 pub struct RunningBox {
     pub name: String,
     pub repo: PathBuf,
+    /// The repos the box holds by folder name, when its folder holds several.
+    pub repos: Vec<String>,
+    /// Whether the box has any host repo to fetch into.
+    pub has_repo: bool,
     /// The agent the box runs, by kind.
     pub agent: String,
     /// `None` for an agent that brings its own model access.
@@ -271,7 +285,7 @@ pub fn terminal(cx: &App, path: &Path) -> Result<()> {
 
 /// Start the box for `plan` in `session`. Prompts for nothing.
 pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<RunningBox> {
-    let Plan { repo, agent: kind, vendor, source, name, image_tag, image_digest } = plan;
+    let Plan { repo, agent: kind, vendor, sources, name, image_tag, image_digest, .. } = plan;
     let agent = cx.agent(Some(&kind))?;
     let box_dir = state::box_dir(cx.home, &name);
     // Start from an empty config folder: files of an earlier agent must not stay.
@@ -343,7 +357,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 
     // The read-only config mount: the agent's configuration with the
     // instructions every chat starts with, and the Git helper for `git push`.
-    let instructions = push::instructions(source.is_some(), &allow, agent.login().is_some());
+    let instructions = push::instructions(&sources, &allow, agent.login().is_some());
     let llm_url = llm.as_ref().map(|_| format!("http://{gateway}:{LLM_PORT}/v1"));
     for file in agent.config(llm_url.as_deref(), &models, &instructions) {
         fs::write(box_dir.join("config").join(file.name), file.content)?;
@@ -361,7 +375,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         &record,
         &image_tag,
         &box_dir.join("config"),
-        source.as_deref(),
+        &sources,
         gateway,
         llm.is_some(),
         &password,
@@ -371,13 +385,15 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let mut tasks = Vec::new();
     let served = serve(
         cx, session, agent, &record, &allow, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
-        source.is_some(), &mut tasks,
+        &sources, &mut tasks,
     )
     .await;
     match served {
         Ok((ui, agent_address)) => Ok(RunningBox {
             name,
             repo: record.repo,
+            repos: sources.iter().filter_map(|source| source.name.clone()).collect(),
+            has_repo: !sources.is_empty(),
             agent: kind,
             vendor: record.vendor,
             allowed_hosts: allow,
@@ -414,7 +430,7 @@ async fn serve(
     log: Log,
     ui_listener: Option<TcpListener>,
     password: &str,
-    has_source: bool,
+    sources: &[git::Source],
     tasks: &mut Vec<JoinHandle<()>>,
 ) -> Result<(Option<Arc<UiGateway>>, Option<SocketAddr>)> {
     let name = &record.name;
@@ -436,7 +452,7 @@ async fn serve(
         log.line(&format!("up: firewall rules loaded on {interface}"));
     }
     // The box's clone must exist before the agent starts in it.
-    git::seed(cx, name, has_source).map_err(failed)?;
+    git::seed(cx, name, sources).map_err(failed)?;
 
     if let Some(llm) = llm {
         let llm_listener = relay::bind_on_gateway(SocketAddr::new(gateway, LLM_PORT), wait).await?;
@@ -452,9 +468,9 @@ async fn serve(
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
 
     // `git push` in the box arrives here; the gate decides by the box's mode.
-    let gate = push::Gate::new(cx, name, &record.repo, log.clone());
+    let gate = push::Gate::new(cx, name, sources, log.clone());
     let control = Arc::new(Control::new(
-        move |branch| match gate.request(branch) {
+        move |request| match gate.request(request) {
             Answer::Published(message) => (StatusCode::OK, message),
             Answer::Queued(message) => (StatusCode::ACCEPTED, message),
             Answer::Refused(message) => (StatusCode::FORBIDDEN, message),
@@ -498,6 +514,9 @@ async fn serve(
 /// `sandcastle up`: one session, one box, until Ctrl-C.
 pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options: Options) -> Result<()> {
     let plan = plan(cx, path, options.vendor.as_deref(), options.agent.as_deref())?;
+    for note in plan.notes() {
+        eprintln!("Note: {note}");
+    }
     if !options.firewall {
         eprintln!("WARNING: --no-firewall: the box can reach other services on this Mac, and");
         eprintln!("         devices on your network may be able to reach the box.");
@@ -525,7 +544,10 @@ pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options
         println!("  Vendor: {vendor}");
     }
     println!("  Allowed hosts: {}", running.allowed_hosts.join(", "));
-    if state::is_repo(&running.repo) {
+    if !running.repos.is_empty() {
+        println!("  Repositories in the box: {}. The agent works on its own clones.", running.repos.join(", "));
+        println!("  `sandcastle fetch` (in another terminal) brings its commits into each of them.");
+    } else if running.has_repo {
         println!("  The agent works on its own clone. `sandcastle fetch` (in another terminal) brings its commits here.");
     } else {
         println!("  This folder is not a Git repository: the box starts with an empty workspace, and nothing");
@@ -559,7 +581,7 @@ fn box_spec(
     record: &BoxRecord,
     image: &str,
     config_dir: &Path,
-    source: Option<&Path>,
+    sources: &[git::Source],
     gateway: IpAddr,
     with_llm: bool,
     password: &str,
@@ -596,9 +618,9 @@ fn box_spec(
         Mount::Volume { name: record.workspace_volume(), target: agent.workspace().into() },
         Mount::Bind { source: config_dir.to_path_buf(), target: agent.config_dir().into(), readonly: true },
     ];
-    if let Some(source) = source {
+    for source in sources {
         // Only `.git`, not the working tree: untracked files such as `.env` stay on the host.
-        spec.mounts.push(Mount::Bind { source: source.to_path_buf(), target: git::SOURCE_MOUNT.into(), readonly: true });
+        spec.mounts.push(Mount::Bind { source: source.git_dir.clone(), target: source.mount(), readonly: true });
     }
     spec
 }
