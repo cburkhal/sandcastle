@@ -24,6 +24,7 @@
 source "$(dirname "$0")/lib.sh"
 
 BOX=sc-spike-10
+ANCHOR=sc-spike-10-anchor
 HOME_VOL=sc-spike-10-home
 IMAGE=sc-spike-claude:dev
 PROXY_PORT=18810
@@ -31,7 +32,7 @@ PROXY_PID=""
 
 cleanup() {
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
-  box_rm "$BOX"
+  box_rm "$BOX"; box_rm "$ANCHOR"
   net_down
   if [ "${KEEP_VOLUME:-0}" = 1 ]; then
     note "kept volume $HOME_VOL (it holds the Claude login); remove it with: container volume rm $HOME_VOL"
@@ -40,7 +41,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-box_rm "$BOX"; net_down
+box_rm "$BOX"; box_rm "$ANCHOR"; net_down
 
 # ask_yes "question" : records the owner's answer as PASS or FAIL.
 ask_yes() {
@@ -55,17 +56,24 @@ container build -t "$IMAGE" --build-arg "CLAUDE_CODE_VERSION=${SPIKE_CLAUDE_CODE
   -f "$SPIKE_DIR/Containerfile.claude" "$SPIKE_DIR" >/dev/null ||
   { fail "image build"; finish; exit; }
 pass "image built"
-note "Claude Code version: $(container run --rm --network none "$IMAGE" claude --version 2>&1 | head -1)"
+note "Claude Code version: $(container run --rm --network none "$IMAGE" \
+  node -p 'require("/usr/local/lib/node_modules/@anthropic-ai/claude-code/package.json").version' 2>&1)"
 
 step "Network and proxy"
 net_up
 GW="$(net_field ipv4Gateway)"; SUBNET="$(net_field ipv4Subnet)"
 PROXY="http://$GW:$PROXY_PORT"
+# The gateway address exists on the host only while a box runs on the network
+# (item 2). A small anchor box keeps it there for the whole run, also while
+# the box itself restarts in step d.
+container run -d --name "$ANCHOR" --network "$NET" --no-dns --read-only --cap-drop ALL -u 1001 \
+  "$IMAGE" sleep infinity >/dev/null || { fail "anchor box start"; finish; exit; }
+command -v tinyproxy >/dev/null || { fail "tinyproxy is not installed (brew install tinyproxy)"; finish; exit; }
 # Allowed: Anthropic's domains and npm. Everything else is refused and logged,
 # so the log answers question b.
 start_proxy "$GW" "$PROXY_PORT" "$SUBNET" \
   '(^|\.)anthropic\.com$' '(^|\.)claude\.ai$' '(^|\.)claude\.com$' '^registry\.npmjs\.org$' ||
-  { fail "tinyproxy did not start"; finish; exit; }
+  { fail "tinyproxy did not start on $GW:$PROXY_PORT (log: $STATE_DIR/tinyproxy.log)"; finish; exit; }
 pass "proxy on $PROXY"
 
 # The box as sandcastle would run it. SPIKE_IMAGE is what volume_init uses.
