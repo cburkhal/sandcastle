@@ -174,6 +174,7 @@ packaging/bundle.sh                       # build sandcastle.app with the CLI in
 - Unlocking reads every vendor's key. If one fails, the window lists it with the reason: Continue works without it (boxes that use it cannot start), Retry reads the vendors and keys again after you fix the reference. Retry asks for the master password again.
 - Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain).
 - `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
+- The first unlock also links `/usr/local/bin/sandcastle` to the command-line tool inside the app, under the same prompt, so `sandcastle` works in Terminal after a `.dmg` install. It leaves a `sandcastle` from somewhere else (such as the Homebrew formula) alone, and fixes the link when the app has moved.
 - The chat opens in your default browser, as with the CLI.
 - `packaging/bundle.sh` needs the Tauri bundler: `cargo install tauri-cli --version "^2" --locked` (the release workflow downloads the prebuilt binary instead). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set (see `packaging/RELEASE.md`); otherwise open it with right-click > Open.
 - Planned install of the app, once signed releases exist: `brew install --cask cburkhal/tap/sandcastle` (template in `packaging/homebrew/`).

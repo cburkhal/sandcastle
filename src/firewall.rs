@@ -13,8 +13,10 @@
 //! when it is told to, and removes all of them when its input closes, which
 //! also happens if sandcastle crashes.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -82,6 +84,47 @@ if ! pfctl -nf {PF_CONF} 2>/dev/null; then
   exit 1
 fi
 pfctl -f {PF_CONF} >/dev/null 2>&1"#
+    )
+}
+
+/// Where the `sandcastle` command is linked for Terminal: on macOS's default
+/// `PATH` (`/etc/paths`), outside Homebrew's own folder.
+pub const CLI_LINK: &str = "/usr/local/bin/sandcastle";
+
+/// Whether [`CLI_LINK`] should point at `cli`: nothing is there, or a link
+/// into another copy of the app (moved, or an older install). A file or a
+/// link that is not sandcastle's own is left alone.
+pub fn cli_link_needed(cli: &Path) -> bool {
+    cli_link_needed_at(Path::new(CLI_LINK), cli)
+}
+
+fn cli_link_needed_at(link: &Path, cli: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => target != cli && target.to_string_lossy().ends_with(".app/Contents/MacOS/sandcastle"),
+        Err(_) => fs::symlink_metadata(link).is_err(),
+    }
+}
+
+/// The root script that links [`CLI_LINK`] to `cli`. Checks again as root,
+/// with the same rule as [`cli_link_needed`], and never fails the helper:
+/// the link is a convenience. Prints nothing on stdout (the helper's channel).
+fn cli_link_script(cli: &Path) -> String {
+    cli_link_script_at(Path::new(CLI_LINK), cli)
+}
+
+fn cli_link_script_at(link: &Path, cli: &Path) -> String {
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    let folder = link.parent().unwrap_or(Path::new("/"));
+    format!(
+        r#"(
+link={link}
+if {{ [ ! -e "$link" ] && [ ! -L "$link" ]; }} || {{ [ -L "$link" ] && case "$(readlink "$link")" in *.app/Contents/MacOS/sandcastle) true;; *) false;; esac; }}; then
+  mkdir -p {folder} && ln -sfn {cli} "$link"
+fi
+) >/dev/null 2>&1 || true"#,
+        link = quote(link),
+        folder = quote(folder),
+        cli = quote(cli)
     )
 }
 
@@ -227,14 +270,29 @@ enum Started {
 impl Firewall {
     /// Start the helper. This is where the sudo prompt appears. With
     /// `add_anchor` the helper first adds sandcastle's line to /etc/pf.conf,
-    /// so a missing line costs no second prompt.
-    pub fn start(prompt: Prompt, add_anchor: bool) -> Result<Self> {
-        let reason = if add_anchor {
-            format!("add one line to {PF_CONF} (once), then load firewall (pf) rules for each box and remove them when it stops")
-        } else {
+    /// and with `link_cli` it links the `sandcastle` command for Terminal
+    /// ([`CLI_LINK`]), so neither costs a second prompt.
+    pub fn start(prompt: Prompt, add_anchor: bool, link_cli: Option<&Path>) -> Result<Self> {
+        let mut once = Vec::new();
+        if add_anchor {
+            once.push(format!("add one line to {PF_CONF}"));
+        }
+        if link_cli.is_some() {
+            once.push(format!("link the sandcastle command to {CLI_LINK}"));
+        }
+        let reason = if once.is_empty() {
             "load firewall (pf) rules for each box, and remove them when it stops".to_string()
+        } else {
+            format!("{} (once), then load firewall (pf) rules for each box and remove them when it stops", once.join(" and "))
         };
-        let script = if add_anchor { anchor_script() } else { String::new() };
+        let mut scripts = Vec::new();
+        if add_anchor {
+            scripts.push(anchor_script());
+        }
+        if let Some(cli) = link_cli {
+            scripts.push(cli_link_script(cli));
+        }
+        let script = scripts.join("\n");
         let command = |askpass| {
             let mut command = sudo(
                 &reason,
@@ -511,5 +569,41 @@ mod tests {
         assert_eq!(parse_interface(ifconfig, "192.168.128.1".parse().unwrap()).as_deref(), Some("bridge100"));
         assert_eq!(parse_interface(ifconfig, "192.168.1.248".parse().unwrap()).as_deref(), Some("en0"));
         assert_eq!(parse_interface(ifconfig, "192.168.128.10".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn the_cli_link_replaces_only_sandcastles_own() {
+        let dir = std::env::temp_dir().join(format!("sandcastle-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("New Place/sandcastle.app/Contents/MacOS/sandcastle");
+        let link = dir.join("bin/sandcastle");
+        let run = || {
+            let status = std::process::Command::new("/bin/sh").arg("-c").arg(cli_link_script_at(&link, &cli)).status().unwrap();
+            assert!(status.success(), "the link script must never fail the helper");
+        };
+        // Nothing there: linked.
+        assert!(cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), cli);
+        assert!(!cli_link_needed_at(&link, &cli));
+        // A link into an older copy of the app: replaced.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/Old/sandcastle.app/Contents/MacOS/sandcastle", &link).unwrap();
+        assert!(cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), cli);
+        // Someone else's link or a file: left alone.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/opt/homebrew/Cellar/sandcastle/0.4.0/bin/sandcastle", &link).unwrap();
+        assert!(!cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("/opt/homebrew/Cellar/sandcastle/0.4.0/bin/sandcastle"));
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "#!/bin/sh\n").unwrap();
+        assert!(!cli_link_needed_at(&link, &cli));
+        run();
+        assert!(fs::read_link(&link).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

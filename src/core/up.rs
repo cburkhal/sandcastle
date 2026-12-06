@@ -502,7 +502,7 @@ pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options
         eprintln!("WARNING: --no-firewall: the box can reach other services on this Mac, and");
         eprintln!("         devices on your network may be able to reach the box.");
     }
-    let session = Session::open(cx, store, options.firewall.then_some(Prompt::Terminal), &|_| {})?;
+    let session = Session::open(cx, store, options.firewall.then_some(Prompt::Terminal), None, &|_| {})?;
     // Other vendors' failures do not matter for this box; its own stops `start`.
     for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| Some(vendor) != plan.vendor.as_ref()) {
         eprintln!("Note: vendor {vendor} is not usable in this session: {error}");

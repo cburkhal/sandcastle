@@ -34,14 +34,26 @@ static RUNTIME: AppleContainer = AppleContainer;
 /// The agents a box can run, the default first.
 static AGENTS: std::sync::LazyLock<[&'static dyn Agent; 2]> = std::sync::LazyLock::new(sandcastle::agent::all);
 
-/// What the password dialog says when unlocking.
-const ASKPASS_UNLOCK: &str = "sandcastle needs your macOS login password (sudo) to load firewall rules. \
-A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box.";
-/// What the password dialog says when adding the firewall line.
-/// The same when unlocking also adds the line to /etc/pf.conf (first run,
-/// or after a macOS update removed it).
-const ASKPASS_UNLOCK_FIRST: &str = "sandcastle needs your macOS login password (sudo) to add one line to /etc/pf.conf \
-and load firewall rules. A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box.";
+/// What the password dialog says when unlocking: what root is needed for.
+/// Unlocking also adds the line to /etc/pf.conf when it is missing (first
+/// run, or after a macOS update removed it) and links the `sandcastle`
+/// command for Terminal when it is not there yet.
+fn askpass_unlock(add_anchor: bool, link_cli: bool) -> String {
+    let mut tasks = Vec::new();
+    if add_anchor {
+        tasks.push("add one line to /etc/pf.conf");
+    }
+    if link_cli {
+        tasks.push("link the sandcastle command to /usr/local/bin");
+    }
+    tasks.push("load firewall rules");
+    let last = tasks.pop().unwrap_or_default();
+    let tasks = if tasks.is_empty() { last.to_string() } else { format!("{} and {last}", tasks.join(", ")) };
+    format!(
+        "sandcastle needs your macOS login password (sudo) to {tasks}. \
+         A box may reach only the sandcastle relay on this Mac, and only this Mac may reach the box."
+    )
+}
 
 /// Write the program `sudo -A` runs when Touch ID is not set up for sudo or
 /// was cancelled. `message` is one of the fixed texts above: no quotes.
@@ -592,12 +604,15 @@ fn open(args: &[&str]) -> Result<(), String> {
 /// has it next to the app's binary (`Contents/MacOS/sandcastle`), which is
 /// on no `PATH` unless the Homebrew cask linked it.
 fn cli_command() -> String {
+    bundled_cli().map(|cli| setup::shell_word(&cli.to_string_lossy())).unwrap_or_else(|| "sandcastle".into())
+}
+
+/// The CLI inside the app bundle, if this app has one (not in a dev build).
+fn bundled_cli() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|folder| folder.join("sandcastle")))
         .filter(|cli| cli.is_file())
-        .map(|cli| setup::shell_word(&cli.to_string_lossy()))
-        .unwrap_or_else(|| "sandcastle".into())
 }
 
 /// What the running command is waiting for. Takes no lock a command holds.
@@ -624,10 +639,13 @@ async fn unlock(inner: Shared<'_>, password: Option<String>) -> Result<(), Strin
             Some(password) if !password.is_empty() => Bitwarden::with_password(Secret::new(password)),
             _ => Bitwarden::new(),
         };
-        let message = if sandcastle::firewall::anchor_configured().unwrap_or(false) { ASKPASS_UNLOCK } else { ASKPASS_UNLOCK_FIRST };
-        let askpass = if inner.firewall { Some(write_askpass(&inner.home, "askpass.sh", message)?) } else { None };
+        let add_anchor = !sandcastle::firewall::anchor_configured().unwrap_or(false);
+        let link_cli = bundled_cli().is_some_and(|cli| sandcastle::firewall::cli_link_needed(&cli));
+        let message = askpass_unlock(add_anchor, link_cli);
+        let askpass = if inner.firewall { Some(write_askpass(&inner.home, "askpass.sh", &message)?) } else { None };
         let prompt = askpass.as_deref().map(Prompt::Askpass);
-        Session::open(&cx, &mut store, prompt, &|step| {
+        let cli = bundled_cli();
+        Session::open(&cx, &mut store, prompt, cli.as_deref(), &|step| {
             let number = match step {
                 Step::Sudo => UNLOCK_SUDO,
                 Step::Secrets => UNLOCK_SECRETS,
@@ -888,7 +906,8 @@ mod tests {
     #[test]
     fn askpass_scripts_are_shell_that_shows_the_fixed_text() {
         let home = std::env::temp_dir().join(format!("sandcastle-askpass-{}", std::process::id()));
-        for message in [super::ASKPASS_UNLOCK, super::ASKPASS_UNLOCK_FIRST] {
+        for (anchor, link) in [(false, false), (true, false), (false, true), (true, true)] {
+            let message = &super::askpass_unlock(anchor, link);
             assert!(!message.contains(['"', '\'', '\\']), "the text is pasted into quotes");
             let path = super::write_askpass(&home, "askpass.sh", message).unwrap();
             let script = std::fs::read_to_string(&path).unwrap();

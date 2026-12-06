@@ -6,6 +6,7 @@
 //! stop. The CLI opens one session per `up`; the app keeps one while it runs.
 //! Dropping the session drops the secrets and removes all firewall rules.
 
+use std::path::Path;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -92,7 +93,16 @@ impl Session {
     /// The only code that may prompt. `sudo` comes first, then the store.
     /// `progress` is told what is being waited for, for a front end that
     /// shows it; the terminal prompts explain themselves.
-    pub fn open(cx: &App, store: &mut dyn SecretStore, sudo: Option<Prompt>, progress: &dyn Fn(Step)) -> Result<Self> {
+    /// `cli`: this front end's own `sandcastle` command, to link for Terminal
+    /// under the same prompt when it is not there yet (the app; the CLI is
+    /// already on the `PATH` when it runs).
+    pub fn open(
+        cx: &App,
+        store: &mut dyn SecretStore,
+        sudo: Option<Prompt>,
+        cli: Option<&Path>,
+        progress: &dyn Fn(Step),
+    ) -> Result<Self> {
         let config = config::load(cx.home)?;
         if config.vendors().is_empty() {
             return Err(anyhow!(
@@ -107,7 +117,8 @@ impl Session {
                 // added by the helper under the same prompt.
                 let add_anchor = !firewall::anchor_configured()?;
                 progress(Step::Sudo);
-                let mut firewall = Firewall::start(prompt, add_anchor)?;
+                let link_cli = cli.filter(|cli| firewall::cli_link_needed(cli));
+                let mut firewall = Firewall::start(prompt, add_anchor, link_cli)?;
                 // Boxes an earlier, crashed run left blocked: once a box is
                 // gone its rules can go. A box that still runs stays blocked.
                 for name in firewall.blocked()? {
