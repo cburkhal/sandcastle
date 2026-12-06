@@ -192,6 +192,18 @@ git merge sandcastle/<branch>         # take the changes
 
 `up` refuses a repo whose `.git/config` contains a token in a remote URL, because the box can read that file.
 
+### Hosts for one box
+
+Every box may reach the hosts in `[egress] allow`. A box can get more, only for itself, from its next start:
+
+```
+sandcastle hosts                      # both lists
+sandcastle hosts add pypi.org files.pythonhosted.org
+sandcastle hosts remove pypi.org
+```
+
+Each added host is a way out for data from that box.
+
 ### Letting the agent push
 
 The agent can also run `git push origin <branch>` in the box. The box has no credentials and pushes nothing itself: the request goes to your Mac, which fetches the branch and pushes it with your own Git setup, always as `sandcastle/<branch>` on your remote. The agent cannot touch `main` or any other branch, cannot force and cannot delete.

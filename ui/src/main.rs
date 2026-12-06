@@ -678,15 +678,7 @@ async fn set_box_vendor(inner: Shared<'_>, name: String, vendor: String) -> Resu
 /// apply at the box's next start.
 #[tauri::command]
 fn set_box_hosts(inner: Shared<'_>, name: String, hosts: Vec<String>) -> Result<(), String> {
-    let mut clean: Vec<String> = Vec::new();
-    for host in hosts.iter().map(|host| host.trim().to_ascii_lowercase()).filter(|host| !host.is_empty()) {
-        if !config::is_host_name(&host) {
-            return Err(format!("\"{host}\" is not an exact host name such as pypi.org (no scheme, port, path or wildcard)."));
-        }
-        if !clean.contains(&host) {
-            clean.push(host);
-        }
-    }
+    let clean = config::clean_hosts(&hosts).map_err(text)?;
     state::update(&inner.home, &name, |record| record.extra_hosts = clean).map_err(text)
 }
 

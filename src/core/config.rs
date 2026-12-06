@@ -263,6 +263,21 @@ impl Settings {
     }
 }
 
+/// Trim, lowercase and dedupe a list of hosts; refuse anything that is not
+/// an exact host name.
+pub fn clean_hosts<S: AsRef<str>>(hosts: &[S]) -> Result<Vec<String>> {
+    let mut clean: Vec<String> = Vec::new();
+    for host in hosts.iter().map(|host| host.as_ref().trim().to_ascii_lowercase()).filter(|host| !host.is_empty()) {
+        if !is_host_name(&host) {
+            bail!("\"{host}\" is not an exact host name such as pypi.org (no scheme, port, path or wildcard).");
+        }
+        if !clean.contains(&host) {
+            clean.push(host);
+        }
+    }
+    Ok(clean)
+}
+
 /// A DNS name with at least two labels: letters, digits and inner hyphens.
 pub fn is_host_name(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
