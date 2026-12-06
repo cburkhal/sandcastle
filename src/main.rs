@@ -2,14 +2,13 @@
 
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
 
-use sandcastle::agent::opencode::OpenCode;
 use sandcastle::core::git::REMOTE;
 use sandcastle::core::lifecycle::{self, App};
 use sandcastle::core::state::{self, PushMode};
-use sandcastle::core::{push};
+use sandcastle::core::{config, push};
 use sandcastle::core::up::Options;
 use sandcastle::runtime::apple_container::AppleContainer;
 use sandcastle::secrets::bitwarden::Bitwarden;
@@ -43,6 +42,27 @@ enum Command {
         /// other services on this Mac. For testing only.
         #[arg(long)]
         no_firewall: bool,
+        /// The vendor (LLM gateway from the config) this box uses; remembered
+        /// for later starts. Needed once when several vendors are configured.
+        #[arg(long)]
+        vendor: Option<String>,
+        /// The agent of a new box: opencode (default) or claude-code (your
+        /// Claude subscription, through Remote Control). Fixed per box
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Log a Claude Code box in to your Claude subscription, once per box.
+    /// The box must be running
+    ClaudeLogin {
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Claude Code on this terminal, inside the running box
+    Claude {
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
     /// Stop the box for a repo; its volumes are kept
     Down {
@@ -80,6 +100,16 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// Show or change the hosts this box may reach on top of `[egress] allow`.
+    /// Changes apply at the next start of the box
+    Hosts {
+        /// add or remove, followed by host names. Without: show the lists
+        action: Option<String>,
+        hosts: Vec<String>,
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Delete the box for a repo with its network and volumes
     Reset {
         #[arg(default_value = ".")]
@@ -101,22 +131,25 @@ fn run(cli: Cli) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
     // One implementation per module so far; the config names them (`kind`).
     let runtime = AppleContainer::new();
-    let agent = OpenCode;
-    let cx = App { home: &home, runtime: &runtime, agent: &agent };
+    let agents = sandcastle::agent::all();
+    let cx = App { home: &home, runtime: &runtime, agents: &agents };
     // Every command talks to the runtime, and its service is down after a reboot.
     cx.runtime.ensure_started()?;
 
     match cli.command {
         Command::Init { no_firewall } => lifecycle::init(&cx, !no_firewall),
         Command::Doctor => lifecycle::doctor(&cx),
-        Command::Up { path, no_browser, no_firewall } => {
-            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall })
+        Command::Up { path, no_browser, no_firewall, vendor, agent } => {
+            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall, vendor, agent })
         }
+        Command::ClaudeLogin { path } => sandcastle::core::up::log_in(&cx, &path),
+        Command::Claude { path } => sandcastle::core::up::terminal(&cx, &path),
         Command::Down { path } => lifecycle::down(&cx, &path),
         Command::Ls => lifecycle::list(&cx),
         Command::Fetch { path } => sandcastle::core::git::fetch(&cx, &path),
         Command::Push { branch, review, deny, path } => push(&cx, &path, branch.as_deref(), review, deny),
         Command::PushMode { mode, path } => push_mode(&cx, &path, mode.as_deref()),
+        Command::Hosts { action, hosts, path } => box_hosts(&cx, &path, action.as_deref(), &hosts),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
     }
 }
@@ -192,6 +225,41 @@ fn push_mode(cx: &App, path: &std::path::Path, mode: Option<&str>) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn box_hosts(cx: &App, path: &std::path::Path, action: Option<&str>, hosts: &[String]) -> Result<()> {
+    let name = state::box_name(&state::box_root(path)?);
+    let record = state::load(cx.home, &name)?
+        .ok_or_else(|| anyhow!("no box for this folder yet; `sandcastle up` creates it"))?;
+    let Some(action) = action else {
+        let global = config::load(cx.home)?.egress.allow;
+        println!("All boxes ([egress] allow): {}", list_or_none(&global));
+        println!("This box only:              {}", list_or_none(&record.extra_hosts));
+        return Ok(());
+    };
+    if hosts.is_empty() {
+        bail!("name at least one host after `{action}`");
+    }
+    let given = config::clean_hosts(hosts)?;
+    let mut new = record.extra_hosts.clone();
+    match action {
+        "add" => new.extend(given.iter().filter(|host| !record.extra_hosts.contains(host)).cloned()),
+        "remove" => new.retain(|host| !given.contains(host)),
+        other => bail!("unknown action \"{other}\" (add, remove)"),
+    }
+    let added: Vec<&String> = new.iter().filter(|host| !record.extra_hosts.contains(host)).collect();
+    state::update(cx.home, &name, |record| record.extra_hosts = new.clone())?;
+    println!("This box only: {}", list_or_none(&new));
+    if !added.is_empty() {
+        let added: Vec<&str> = added.iter().map(|host| host.as_str()).collect();
+        println!("WARNING: the agent can send data to {}.", added.join(", "));
+    }
+    println!("Applies at the next start of the box.");
+    Ok(())
+}
+
+fn list_or_none(hosts: &[String]) -> String {
+    if hosts.is_empty() { "(none)".into() } else { hosts.join(", ") }
 }
 
 /// `up` runs in the foreground: the box and its relay live as long as this

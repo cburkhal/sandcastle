@@ -13,8 +13,10 @@
 //! when it is told to, and removes all of them when its input closes, which
 //! also happens if sandcastle crashes.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -32,13 +34,19 @@ fn has_anchor_line(pf_conf: &str) -> bool {
     pf_conf.lines().any(|line| line.trim() == ANCHOR_LINE)
 }
 
-fn sudo(reason: &str, why: &str) -> Command {
+/// `sudo` with its options, ready for the program and its arguments.
+/// `askpass`: ask through that program (`sudo -A`) instead of the terminal.
+/// Options must come before the program: after it they are its arguments.
+fn sudo(reason: &str, why: &str, askpass: Option<&std::path::Path>) -> Command {
     println!("\n>> macOS login password or Touch ID (sudo, admin rights on this Mac)");
     println!("   Needed to: {reason}");
     println!("   Why: {why}");
     println!("   (No prompt appears if sudo was used in this terminal a moment ago.)");
     let mut command = Command::new("sudo");
     command.args(["-p", "   macOS password for %u: "]);
+    if let Some(program) = askpass {
+        command.arg("-A").env("SUDO_ASKPASS", program);
+    }
     command
 }
 
@@ -48,8 +56,25 @@ pub fn install_anchor() -> Result<()> {
     if anchor_configured()? {
         return Ok(());
     }
-    // The file is checked with `pfctl -n` before it replaces the live rules.
-    let script = format!(
+    let status = sudo(
+        &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
+        "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
+        None,
+    )
+    .args(["/bin/sh", "-c", &anchor_script()])
+    .status()?;
+    if !status.success() {
+        bail!("could not add the anchor line to {PF_CONF}");
+    }
+    println!("Added `{ANCHOR_LINE}` to {PF_CONF}.");
+    Ok(())
+}
+
+/// The root script that adds the anchor line. The file is checked with
+/// `pfctl -n` before it replaces the live rules; on failure the backup is
+/// restored. Prints nothing on stdout (the helper's channel).
+fn anchor_script() -> String {
+    format!(
         r#"set -e
 cp {PF_CONF} {PF_CONF}.sandcastle-backup
 printf '\n# sandcastle: rules for each running box are loaded below this anchor.\n%s\n' '{ANCHOR_LINE}' >> {PF_CONF}
@@ -58,33 +83,67 @@ if ! pfctl -nf {PF_CONF} 2>/dev/null; then
   echo "pf rejected the new {PF_CONF}; the old file was restored" >&2
   exit 1
 fi
-pfctl -f {PF_CONF} 2>/dev/null"#
-    );
-    let status = sudo(
-        &format!("add one line to {PF_CONF} and reload it (backup: {PF_CONF}.sandcastle-backup)"),
-        "the line gives sandcastle a place for per-box rules; it allows or blocks nothing by itself",
+pfctl -f {PF_CONF} >/dev/null 2>&1"#
     )
-        .args(["/bin/sh", "-c", &script])
-        .status()?;
-    if !status.success() {
-        bail!("could not add the anchor line to {PF_CONF}");
+}
+
+/// Where the `sandcastle` command is linked for Terminal: on macOS's default
+/// `PATH` (`/etc/paths`), outside Homebrew's own folder.
+pub const CLI_LINK: &str = "/usr/local/bin/sandcastle";
+
+/// Whether [`CLI_LINK`] should point at `cli`: nothing is there, or a link
+/// into another copy of the app (moved, or an older install). A file or a
+/// link that is not sandcastle's own is left alone.
+pub fn cli_link_needed(cli: &Path) -> bool {
+    cli_link_needed_at(Path::new(CLI_LINK), cli)
+}
+
+fn cli_link_needed_at(link: &Path, cli: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => target != cli && target.to_string_lossy().ends_with(".app/Contents/MacOS/sandcastle"),
+        Err(_) => fs::symlink_metadata(link).is_err(),
     }
-    println!("Added `{ANCHOR_LINE}` to {PF_CONF}.");
-    Ok(())
+}
+
+/// The root script that links [`CLI_LINK`] to `cli`. Checks again as root,
+/// with the same rule as [`cli_link_needed`], and never fails the helper:
+/// the link is a convenience. Prints nothing on stdout (the helper's channel).
+fn cli_link_script(cli: &Path) -> String {
+    cli_link_script_at(Path::new(CLI_LINK), cli)
+}
+
+fn cli_link_script_at(link: &Path, cli: &Path) -> String {
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    let folder = link.parent().unwrap_or(Path::new("/"));
+    format!(
+        r#"(
+link={link}
+if {{ [ ! -e "$link" ] && [ ! -L "$link" ]; }} || {{ [ -L "$link" ] && case "$(readlink "$link")" in *.app/Contents/MacOS/sandcastle) true;; *) false;; esac; }}; then
+  mkdir -p {folder} && ln -sfn {cli} "$link"
+fi
+) >/dev/null 2>&1 || true"#,
+        link = quote(link),
+        folder = quote(folder),
+        cli = quote(cli)
+    )
 }
 
 /// The rules for one box, by bridge interface so that IPv6 is covered too.
 /// Verified in spike item 9.
-pub fn rules(interface: &str, subnet: &str, gateway: IpAddr, relay_ports: &[u16], agent_port: u16) -> Vec<String> {
+/// `agent_port`: the agent's web UI in the box, if it has one.
+pub fn rules(interface: &str, subnet: &str, gateway: IpAddr, relay_ports: &[u16], agent_port: Option<u16>) -> Vec<String> {
     let ports: Vec<String> = relay_ports.iter().map(u16::to_string).collect();
-    vec![
+    let mut rules = vec![
         // The box may talk to the relay, and to nothing else on this Mac.
         format!("pass in quick on {interface} inet proto tcp from {subnet} to {gateway} port {{ {} }}", ports.join(", ")),
+    ];
+    if let Some(agent_port) = agent_port {
         // Only the Mac itself may talk to the agent; forwarded LAN traffic may not.
-        format!("pass out quick on {interface} inet proto tcp from {gateway} to {subnet} port {agent_port} keep state"),
-        format!("block return in quick on {interface} all"),
-        format!("block return out quick on {interface} all"),
-    ]
+        rules.push(format!("pass out quick on {interface} inet proto tcp from {gateway} to {subnet} port {agent_port} keep state"));
+    }
+    rules.push(format!("block return in quick on {interface} all"));
+    rules.push(format!("block return out quick on {interface} all"));
+    rules
 }
 
 /// Name of the host interface that carries `gateway`, from `ifconfig` output.
@@ -137,6 +196,8 @@ pub struct Firewall {
 const HELPER: &str = r#"trap '' INT TERM HUP
 blocked="$1/sandcastle-pf-blocked"
 tokens="$1/sandcastle-pf-tokens"
+# $2, if given, adds the anchor line to /etc/pf.conf first: one prompt for both.
+if [ -n "$2" ] && ! sh -c "$2" >/dev/null 2>&1 </dev/null; then echo anchor-failed; exit 0; fi
 if pfctl -sr 2>/dev/null </dev/null | grep -q '^anchor "sandcastle/\*"'; then echo ready; else echo no-anchor; exit 0; fi
 token=$(pfctl -E 2>&1 </dev/null | awk '/Token/{print $NF}')
 boxes=""
@@ -200,37 +261,59 @@ enum Started {
     Ready(Firewall),
     /// The helper ran as root and found pf without sandcastle's anchor.
     NoAnchor,
+    /// The helper could not add the anchor line to /etc/pf.conf.
+    AnchorFailed,
     /// `sudo` did not run the helper: no or wrong authentication.
     Refused,
 }
 
 impl Firewall {
-    /// Start the helper. This is where the sudo prompt appears.
-    pub fn start(prompt: Prompt) -> Result<Self> {
-        let command = || {
+    /// Start the helper. This is where the sudo prompt appears. With
+    /// `add_anchor` the helper first adds sandcastle's line to /etc/pf.conf,
+    /// and with `link_cli` it links the `sandcastle` command for Terminal
+    /// ([`CLI_LINK`]), so neither costs a second prompt.
+    pub fn start(prompt: Prompt, add_anchor: bool, link_cli: Option<&Path>) -> Result<Self> {
+        let mut once = Vec::new();
+        if add_anchor {
+            once.push(format!("add one line to {PF_CONF}"));
+        }
+        if link_cli.is_some() {
+            once.push(format!("link the sandcastle command to {CLI_LINK}"));
+        }
+        let reason = if once.is_empty() {
+            "load firewall (pf) rules for each box, and remove them when it stops".to_string()
+        } else {
+            format!("{} (once), then load firewall (pf) rules for each box and remove them when it stops", once.join(" and "))
+        };
+        let mut scripts = Vec::new();
+        if add_anchor {
+            scripts.push(anchor_script());
+        }
+        if let Some(cli) = link_cli {
+            scripts.push(cli_link_script(cli));
+        }
+        let script = scripts.join("\n");
+        let command = |askpass| {
             let mut command = sudo(
-                "load firewall (pf) rules for each box, and remove them when it stops",
+                &reason,
                 "a box may reach only sandcastle's relay on this Mac, and only this Mac may reach the box",
+                askpass,
             );
-            command.args(["/bin/sh", "-c", HELPER, "sandcastle-firewall", HELPER_STATE_DIR]);
+            command.args(["/bin/sh", "-c", HELPER, "sandcastle-firewall", HELPER_STATE_DIR, &script]);
             command
         };
         let started = match prompt {
-            Prompt::Terminal => Self::spawn(command())?,
+            Prompt::Terminal => Self::spawn(command(None))?,
             Prompt::Askpass(program) => {
                 // `sudo -A` goes straight to the askpass program and never
                 // offers Touch ID (checked on macOS 27, 2026-11-13). Plain
                 // `sudo` offers it even without a terminal, and fails at once
                 // when Touch ID is not set up for sudo or is cancelled. So:
                 // Touch ID first, the password dialog second.
-                let mut plain = command();
+                let mut plain = command(None);
                 plain.stderr(Stdio::null());
                 match Self::spawn(plain)? {
-                    Started::Refused => {
-                        let mut dialog = command();
-                        dialog.arg("-A").env("SUDO_ASKPASS", program);
-                        Self::spawn(dialog)?
-                    }
+                    Started::Refused => Self::spawn(command(Some(program)))?,
                     other => other,
                 }
             }
@@ -239,6 +322,9 @@ impl Firewall {
             Started::Ready(firewall) => Ok(firewall),
             Started::NoAnchor => bail!(
                 "pf does not have sandcastle's anchor loaded. Run `sandcastle init` (a macOS update may have reset {PF_CONF})"
+            ),
+            Started::AnchorFailed => bail!(
+                "could not add sandcastle's line to {PF_CONF}: pf rejected it, and the old file was restored ({PF_CONF}.sandcastle-backup)"
             ),
             Started::Refused => bail!("sudo did not start the firewall helper (wrong password, cancelled, or no admin rights?)"),
         }
@@ -258,9 +344,16 @@ impl Firewall {
             "ready" => Ok(Started::Ready(Firewall { child, input, output })),
             other => {
                 let no_anchor = other == "no-anchor";
+                let anchor_failed = other == "anchor-failed";
                 drop(input);
                 let _ = child.wait();
-                Ok(if no_anchor { Started::NoAnchor } else { Started::Refused })
+                Ok(if no_anchor {
+                    Started::NoAnchor
+                } else if anchor_failed {
+                    Started::AnchorFailed
+                } else {
+                    Started::Refused
+                })
             }
         }
     }
@@ -335,7 +428,7 @@ mod tests {
 
     #[test]
     fn rules_match_the_set_verified_in_the_spike() {
-        let rules = rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4180, 4181], 4096);
+        let rules = rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4180, 4181], Some(4096));
         assert_eq!(
             rules,
             [
@@ -345,6 +438,10 @@ mod tests {
                 "block return out quick on bridge100 all",
             ]
         );
+        // An agent without a web UI: nothing goes from the Mac into the box.
+        let rules = super::rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4181, 4182], None);
+        assert_eq!(rules.len(), 3);
+        assert!(!rules.iter().any(|rule| rule.starts_with("pass out")));
     }
 
     /// A helper with a fake `pfctl` that records its calls in `<dir>/calls`.
@@ -377,6 +474,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sandcastle-fw-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn helper_adds_the_anchor_line_first_and_reports_when_that_fails() {
+        let dir = test_dir("anchor");
+        drop(fake_helper(&dir)); // writes the fake pfctl
+        let spawn = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", HELPER, "sandcastle-firewall"]).arg(&dir).arg(script);
+            command.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+            Firewall::spawn(command).unwrap()
+        };
+        let added = dir.join("added");
+        match spawn(&format!("echo noise; touch {}", added.display())) {
+            Started::Ready(firewall) => drop(firewall),
+            _ => panic!("the helper should be ready after adding the line"),
+        }
+        assert!(added.exists(), "the script ran before the helper said ready");
+        assert!(matches!(spawn("exit 1"), Started::AnchorFailed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -452,5 +569,41 @@ mod tests {
         assert_eq!(parse_interface(ifconfig, "192.168.128.1".parse().unwrap()).as_deref(), Some("bridge100"));
         assert_eq!(parse_interface(ifconfig, "192.168.1.248".parse().unwrap()).as_deref(), Some("en0"));
         assert_eq!(parse_interface(ifconfig, "192.168.128.10".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn the_cli_link_replaces_only_sandcastles_own() {
+        let dir = std::env::temp_dir().join(format!("sandcastle-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("New Place/sandcastle.app/Contents/MacOS/sandcastle");
+        let link = dir.join("bin/sandcastle");
+        let run = || {
+            let status = std::process::Command::new("/bin/sh").arg("-c").arg(cli_link_script_at(&link, &cli)).status().unwrap();
+            assert!(status.success(), "the link script must never fail the helper");
+        };
+        // Nothing there: linked.
+        assert!(cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), cli);
+        assert!(!cli_link_needed_at(&link, &cli));
+        // A link into an older copy of the app: replaced.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/Old/sandcastle.app/Contents/MacOS/sandcastle", &link).unwrap();
+        assert!(cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), cli);
+        // Someone else's link or a file: left alone.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/opt/homebrew/Cellar/sandcastle/0.4.0/bin/sandcastle", &link).unwrap();
+        assert!(!cli_link_needed_at(&link, &cli));
+        run();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("/opt/homebrew/Cellar/sandcastle/0.4.0/bin/sandcastle"));
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "#!/bin/sh\n").unwrap();
+        assert!(!cli_link_needed_at(&link, &cli));
+        run();
+        assert!(fs::read_link(&link).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

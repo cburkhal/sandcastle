@@ -12,8 +12,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 use super::{BoxSpec, BoxState, BoxStatus, ExecOutput, Mount, Network, NetworkInfo, SandboxRuntime};
+use crate::setup::{Fix, Requirement};
 
 const BIN: &str = "container";
+/// The release sandcastle is tested with, offered as a download when
+/// `container` is missing. Not in Homebrew. The checksum is of the signed
+/// installer as published on GitHub; update both together.
+// renovate: datasource=github-releases depName=apple/container
+const TESTED_VERSION: &str = "1.7.1";
+const INSTALLER_SHA256: &str = "b6739caf3d47ca53a78f1a7edf32521420a75c7941838c3cefa75f30b80f5a97";
 
 pub struct AppleContainer;
 
@@ -135,6 +142,26 @@ fn exec_output(output: Output) -> ExecOutput {
     }
 }
 
+/// Text without terminal colour codes (`ESC [ ... letter`), for showing a
+/// box's output in the app and in error messages.
+fn without_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Parse the output of `container inspect <name>`.
 fn parse_inspect(json: &str) -> Result<BoxStatus> {
     let value: Value = serde_json::from_str(json).context("unexpected `container inspect` output")?;
@@ -166,6 +193,30 @@ fn parse_network(json: &str) -> Result<NetworkInfo> {
 }
 
 impl SandboxRuntime for AppleContainer {
+    fn requirements(&self) -> Vec<Requirement> {
+        const TITLE: &str = "Apple container installed";
+        match call(&strings(&["--version"]), None) {
+            Ok(output) if output.status.success() => {
+                vec![Requirement::met("runtime", TITLE, String::from_utf8_lossy(&output.stdout).trim().to_string())]
+            }
+            _ => vec![Requirement::missing(
+                "runtime",
+                TITLE,
+                format!(
+                    "Apple's tool that runs each box in its own VM. sandcastle downloads Apple's signed installer \
+                     for version {TESTED_VERSION}, the one it is tested with, checks its SHA-256 and opens it. \
+                     macOS Installer then asks for an admin password."
+                ),
+                vec![Fix::Installer {
+                    url: format!(
+                        "https://github.com/apple/container/releases/download/{TESTED_VERSION}/container-{TESTED_VERSION}-installer-signed.pkg"
+                    ),
+                    sha256: INSTALLER_SHA256.into(),
+                }],
+            )],
+        }
+    }
+
     fn ensure_started(&self) -> Result<()> {
         // `container system status` exits non-zero while the services are down.
         if call(&strings(&["system", "status"]), None)?.status.success() {
@@ -202,6 +253,11 @@ impl SandboxRuntime for AppleContainer {
     fn image_digest(&self, tag: &str) -> Result<Option<String>> {
         let output = call(&strings(&["image", "inspect", tag]), None)?;
         if !output.status.success() {
+            // With the services down every lookup fails: that says nothing
+            // about the image (after a reboot, for example).
+            if !call(&strings(&["system", "status"]), None)?.status.success() {
+                bail!("the container services are not running");
+            }
             return Ok(None);
         }
         let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
@@ -276,6 +332,15 @@ impl SandboxRuntime for AppleContainer {
         argv
     }
 
+    fn exec_terminal(&self, name: &str, command: &[String]) -> Result<bool> {
+        let status = Command::new(BIN)
+            .args(["exec", "--interactive", "--tty", name])
+            .args(command)
+            .status()
+            .with_context(|| format!("could not start `{BIN}`; is Apple container installed?"))?;
+        Ok(status.success())
+    }
+
     fn remove(&self, name: &str) -> Result<()> {
         if self.inspect(name)?.state != BoxState::Missing {
             call_ok(&strings(&["delete", "--force", name]))?;
@@ -299,6 +364,7 @@ impl SandboxRuntime for AppleContainer {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let text = without_ansi(&text);
         let all: Vec<&str> = text.lines().collect();
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
@@ -306,6 +372,13 @@ impl SandboxRuntime for AppleContainer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn box_output_loses_its_colour_codes() {
+        assert_eq!(without_ansi("\u{1b}[0m\u{1b}[31mError: x\u{1b}[0m"), "Error: x");
+        assert_eq!(without_ansi("plain [text]"), "plain [text]");
+    }
+
     use super::*;
 
     #[test]

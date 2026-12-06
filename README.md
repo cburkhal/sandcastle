@@ -126,15 +126,17 @@ cargo build --release
 ./target/release/sandcastle init
 ```
 
-`init` writes `~/.config/sandcastle/config.toml`, adds one line (`anchor "sandcastle/*"`) to `/etc/pf.conf` and builds the box image. It asks for your macOS password for the `/etc/pf.conf` change and keeps a backup next to it.
+`init` writes `~/.config/sandcastle/config.toml`, adds one line (`anchor "sandcastle/*"`) to `/etc/pf.conf` and builds the box image. It asks for your macOS password for the `/etc/pf.conf` change and keeps a backup next to it. If the line is missing later (a macOS update can remove it), `up` and unlocking in the app add it again under the admin prompt they ask for anyway.
 
 Edit `~/.config/sandcastle/config.toml`:
 
 ```toml
-[llm]
+[vendors.work]
 base_url = "https://<litellm-host>"
 api_key  = "bitwarden://<item name or id>/password"
 ```
+
+Each `[vendors.<name>]` is one OpenAI-compatible gateway (LiteLLM, Requesty, ...). Add several if you like; each box uses one. With more than one, choose it once with `sandcastle up --vendor <name>`; the box remembers it. A config with the older single `[llm]` section still works and counts as the vendor `default`.
 
 Then, in any Git repository (use the full path to the binary, or put it on your `PATH`):
 
@@ -166,11 +168,41 @@ cargo run -p sandcastle-ui                # run it from the source tree
 packaging/bundle.sh                       # build sandcastle.app with the CLI inside
 ```
 
-- Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (`bw login`, or the API key in the Keychain).
+- Until everything is in place, the app shows a setup list instead of the unlock form: Apple `container` and the Bitwarden CLI installed, the CLI logged in, the config file, the firewall line in `/etc/pf.conf`, the box image, and the LLM gateway. Each step says what was found and how to fix it. For Apple `container`, Download and install fetches Apple's signed installer for the tested version (the link and its SHA-256 are shown, so you can check them), verifies the checksum and opens macOS Installer. Other tools come as a command with Copy and Copy and open Terminal. Logging the Bitwarden CLI in happens in the app: pick bitwarden.com, bitwarden.eu or a self-hosted server, then email and master password, and a two-step code if asked. Bitwarden's new-device verification code can only be typed into `bw` in a terminal: run `bw login` there (the app has already set the server) and click Check again. The rest of `init` happens in the app: the box image builds by itself in the background once Apple `container` is installed (no password needed), and a missing firewall line is added when you unlock, under the same Touch ID or password prompt. The default config (no secrets) is written when there is none. So the app needs no terminal apart from installing `bw`, and `bw login` when Bitwarden asks for a new-device code.
+- Settings (the gear button): the vendors (each a gateway URL and a key reference; add, edit, remove), the hosts boxes may reach, and CPU and memory per box. Saving changes only those values in `~/.config/sandcastle/config.toml`; comments and other lines stay. The key must be a reference such as `bitwarden://<item>/password`, never the key itself. A newly added host is flagged before you save: every box can send data to it. Changes apply to boxes started after saving; a new or changed vendor at the next unlock, or after Retry.
+- Each box has its own vendor and its own extra hosts, in its detail pane. A new box asks for its vendor when there are several. The vendor can be changed while the box is stopped; extra hosts add to the list in Settings, only for that box, from its next start.
+- Unlocking reads every vendor's key. If one fails, the window lists it with the reason: Continue works without it (boxes that use it cannot start), Retry reads the vendors and keys again after you fix the reference. Retry asks for the master password again.
+- Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain).
 - `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
+- The first unlock also links `/usr/local/bin/sandcastle` to the command-line tool inside the app, under the same prompt, so `sandcastle` works in Terminal after a `.dmg` install. It leaves a `sandcastle` from somewhere else (such as the Homebrew formula) alone, and fixes the link when the app has moved.
 - The chat opens in your default browser, as with the CLI.
 - `packaging/bundle.sh` needs the Tauri bundler: `cargo install tauri-cli --version "^2" --locked` (the release workflow downloads the prebuilt binary instead). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set (see `packaging/RELEASE.md`); otherwise open it with right-click > Open.
 - Planned install of the app, once signed releases exist: `brew install --cask cburkhal/tap/sandcastle` (template in `packaging/homebrew/`).
+
+### Claude Code boxes (your Claude subscription)
+
+A box can run Claude Code instead of OpenCode, with your Claude Pro or Max subscription. You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. Sessions run in Claude Code's auto mode: it approves lower-risk actions itself and blocks the rest; bypass mode is off.
+
+```
+sandcastle up --agent claude-code          # first start builds its image (a few minutes)
+sandcastle claude-login                    # in another terminal, once per box
+sandcastle claude                          # optional: Claude Code on this terminal, in the box
+```
+
+In the app: `+`, then "Claude (subscription)". The box shows "Log in to Claude"; the button opens a Terminal window with the login, and the box pane shows the steps and which one you are at:
+
+1. Sign in with your subscription (open the link, paste the code back).
+2. Remote Control starts once: answer `y` to trust the folder and `y` to enable it.
+3. When it shows its link, press Ctrl-C. The box then starts Remote Control by itself; close the window.
+
+"Open in Claude app" opens the box's session; it is listed under the folder name.
+
+What is different from an OpenCode box:
+
+- The login stays in the box's home volume, so it is not needed again after a restart. It is gone after delete or `reset`. It is a full login: if it leaked, someone could use your subscription until you revoke it in your Claude account settings. Keep two-step login on your Claude account: whoever controls the account can drive the box.
+- The box may also reach `api.anthropic.com` and `platform.claude.com`. Your claude.ai connectors (`mcp-proxy.anthropic.com`) stay blocked.
+- A box keeps its agent. To switch, delete the box and start it again.
+- Claude Code is pinned and updates only with sandcastle.
 
 ### Getting the agent's work
 
@@ -185,6 +217,18 @@ git merge sandcastle/<branch>         # take the changes
 `fetch` checks nothing out and merges nothing. Review before you merge: treat the commits like a pull request from a stranger. Work the agent has not committed stays in the box. New commits of yours reach the box at the next `up`, or when the agent runs `git fetch origin`.
 
 `up` refuses a repo whose `.git/config` contains a token in a remote URL, because the box can read that file.
+
+### Hosts for one box
+
+Every box may reach the hosts in `[egress] allow`. A box can get more, only for itself, from its next start:
+
+```
+sandcastle hosts                      # both lists
+sandcastle hosts add pypi.org files.pythonhosted.org
+sandcastle hosts remove pypi.org
+```
+
+Each added host is a way out for data from that box.
 
 ### Letting the agent push
 

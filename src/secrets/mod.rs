@@ -9,6 +9,8 @@ pub mod bitwarden;
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::setup::Requirement;
+
 /// A secret value. It deliberately has no `Debug`, `Display` or `Clone`, so
 /// it cannot be printed or copied around by accident.
 pub struct Secret(String);
@@ -32,6 +34,11 @@ pub trait SecretStore: Send + Sync {
     fn unlock(&mut self, reason: &str) -> Result<()>;
     /// Resolve the part of a reference after `<scheme>://`. Never prompts.
     fn resolve(&self, path: &str) -> Result<Secret>;
+    /// Whether the store's tools are installed and set up, for the setup
+    /// list. Never prompts and reads no secret.
+    fn requirements(&self) -> Vec<Requirement> {
+        Vec::new()
+    }
 }
 
 /// Resolves the values in the config file. Unlocks the store only if a value
@@ -44,6 +51,16 @@ pub struct Resolver<'a> {
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a mut dyn SecretStore) -> Self {
         Resolver { store, unlocked: false }
+    }
+
+    /// Unlock the store now, so a wrong master password fails here and not
+    /// as one unreadable secret among others.
+    pub fn unlock(&mut self, what: &str) -> Result<()> {
+        if !self.unlocked {
+            self.store.unlock(&format!("read {what}"))?;
+            self.unlocked = true;
+        }
+        Ok(())
     }
 
     /// A value that must not be written into the config itself.

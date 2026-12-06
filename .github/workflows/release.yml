@@ -64,6 +64,18 @@ jobs:
           verdict="$(spctl -a -vv "$app" 2>&1 || true)"
           echo "$verdict"
           grep -q "source=Notarized Developer ID" <<<"$verdict"
+      - name: Keep the .dmg of a manual run
+        # Without a tag there is no release to attach it to. Download it with
+        # `gh run download <run id> --repo cburkhal/sandcastle`, for example
+        # to test a branch on a Mac without Rust.
+        if: github.ref_type != 'tag'
+        # renovate: datasource=github-tags depName=actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandcastle-dmg
+          path: target/release/bundle/dmg/*.dmg
+          retention-days: 7
+          if-no-files-found: error
       - name: Attach the .dmg to the release
         if: github.ref_type == 'tag'
         env:

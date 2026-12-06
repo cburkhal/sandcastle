@@ -25,6 +25,18 @@ pub struct BoxRecord {
     /// Lives here, on the host: a repo must not widen its own access.
     #[serde(default)]
     pub push: PushMode,
+    /// The config's vendor the box's model requests go to. `None` for boxes
+    /// from before vendors: they use the only vendor there is.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Hosts this box may reach on top of the config's `[egress] allow`.
+    /// Here, on the host, for the same reason as `push`.
+    #[serde(default)]
+    pub extra_hosts: Vec<String>,
+    /// The agent the box runs, by kind. `None`: the default (OpenCode). Fixed
+    /// when the box is created; its home volume belongs to that agent.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// What `git push` in the box leads to. The box never pushes itself: the Mac
@@ -83,6 +95,13 @@ pub fn box_dir(home: &Path, name: &str) -> PathBuf {
 
 fn record_path(home: &Path, name: &str) -> PathBuf {
     dir(home).join("boxes").join(format!("{name}.json"))
+}
+
+/// Change the record of an existing box.
+pub fn update(home: &Path, name: &str, change: impl FnOnce(&mut BoxRecord)) -> Result<()> {
+    let mut record = load(home, name)?.ok_or_else(|| anyhow::anyhow!("no box named {name} exists"))?;
+    change(&mut record);
+    save(home, &record)
 }
 
 pub fn save(home: &Path, record: &BoxRecord) -> Result<()> {
@@ -217,6 +236,9 @@ mod tests {
             image_digest: "sha256:x".into(),
             ui_port: None,
             push: PushMode::Ask,
+            vendor: Some("work".into()),
+            extra_hosts: vec!["pypi.org".into()],
+            agent: None,
         };
         save(&home, &record("sc-b")).unwrap();
         save(&home, &record("sc-a")).unwrap();

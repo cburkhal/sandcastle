@@ -61,15 +61,21 @@ form { max-width: 460px; }
 form div { display: flex; flex-direction: column; gap: 6px; }
 label { font-weight: 500; }
 
-button, input {
+button, input, textarea, select {
   min-height: 44px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--ground); color: var(--text); font: inherit;
 }
 button { font-weight: 500; cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+/* Amber: the owner has to act (log a Claude Code box in). */
+button.decide { background: var(--wait-fill); border-color: var(--wait-fill); color: var(--wait-text); font-weight: 600; }
+#terminal-note { overflow-wrap: anywhere; }
+/* Notices can carry a box's last output, line by line. */
+#notices li > span { white-space: pre-wrap; overflow-wrap: anywhere; }
 button.icon { width: 44px; padding: 0; font-size: 20px; }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+textarea { padding: 10px 12px; font: 13px/1.5 ui-monospace, Menlo, monospace; resize: vertical; }
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 #branches { list-style: none; border: 1px solid var(--line); border-radius: 8px; }
 #branches:empty { display: none; }
@@ -94,11 +100,74 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   width: 18px; height: 18px; flex: none; border-radius: 50%;
   border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite;
 }
+.busy-inline { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--selected); font-size: 13px; font-weight: 500; }
+.busy-inline[hidden] { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
-#setup { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
-#problems { display: flex; flex-direction: column; gap: 8px; padding-left: 20px; overflow-wrap: anywhere; }
+#setup { display: flex; flex-direction: column; gap: 16px; max-width: 680px; }
+#setup .row { align-items: flex-start; }
+/* Setup steps: done is quiet, a step to do needs the owner (amber). */
+#requirements { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+#requirements li { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
+#requirements li > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+#requirements li.done { color: var(--muted); }
+#requirements li.todo { border-color: var(--wait-line); background: var(--wait-ground); }
+#requirements strong { font-weight: 600; }
+#requirements .hint { overflow-wrap: anywhere; }
+#requirements li.todo .hint { color: var(--text); }
+#requirements .mark {
+  width: 20px; height: 20px; flex: none; margin-top: 1px; border-radius: 50%; border: 1px solid var(--muted);
+  display: flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1;
+}
+#requirements li.done .mark { background: var(--muted); color: var(--ground); }
+#requirements li.todo .mark { border: 2px solid var(--wait-fill); }
+/* Login steps of an agent in its box: same look as the setup steps; the
+   current one needs the owner (amber), later ones wait quietly. */
+#login-steps { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+#login-steps li { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
+#login-steps li > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+#login-steps li.done, #login-steps li.later { color: var(--muted); }
+#login-steps li.todo { border-color: var(--wait-line); background: var(--wait-ground); }
+#login-steps strong { font-weight: 600; }
+#login-steps li.todo .hint { color: var(--text); overflow-wrap: anywhere; }
+#login-steps .mark {
+  width: 20px; height: 20px; flex: none; margin-top: 1px; border-radius: 50%; border: 1px solid var(--muted);
+  display: flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1;
+}
+#login-steps li.done .mark { background: var(--muted); color: var(--ground); }
+#login-steps li.todo .mark { border: 2px solid var(--wait-fill); }
+#requirements .fix { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+#requirements .fix .mono {
+  flex: 1 1 240px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--ground); overflow-wrap: anywhere; user-select: all;
+}
+#requirements .fix button { min-height: 36px; padding: 0 12px; font-size: 13px; }
+#requirements .fix.installer { flex-direction: column; align-items: flex-start; }
+#requirements .fix.installer .mono { flex: none; padding: 0; border: 0; background: none; user-select: text; }
+#requirements .fix.installer .hint { color: var(--muted); }
+/* The Bitwarden login form inside its setup step. */
+#requirements form.login { flex: 1; max-width: 520px; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+#requirements form.login input, #requirements form.login select { width: 100%; }
+#requirements form.login .pair { flex-direction: row; gap: 12px; }
+#requirements form.login .pair > div { flex: 1; }
+#requirements form.login .segments { flex-direction: row; gap: 0; }
+#requirements form.login .segments button { min-height: 36px; font-size: 13px; }
+#requirements form.login .actions { flex-direction: row; align-items: center; gap: 12px; flex-wrap: wrap; }
+#requirements form.login button.primary { align-self: flex-start; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .problem { font-size: 12px; color: var(--error); }
+.warning { padding: 8px 10px; border: 1px solid var(--wait-line); border-radius: 6px; background: var(--wait-ground); color: var(--wait); font-size: 12px; font-weight: 600; }
+.brand .actions { display: flex; gap: 6px; }
+
+/* Settings: a form of fieldsets; neutral, like settings elsewhere. */
+#settings { max-width: 560px; gap: 20px; }
+#settings .heading { gap: 4px; }
+#settings fieldset { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+#settings legend { padding: 0 6px; font-size: 15px; font-weight: 600; }
+#settings .pair { flex-direction: row; gap: 16px; }
+#settings .pair > div { flex: 1; }
+#settings .actions { flex-direction: row; }
+#settings input, #settings textarea { width: 100%; }
 
 /* The detail pane, top to bottom: notices, header, waiting, work, settings, delete. */
 .brand .name { display: flex; align-items: baseline; gap: 8px; }
@@ -143,3 +212,19 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 #steps li.done .mark { background: var(--muted); }
 #steps li.current { border-color: var(--accent); background: var(--panel); color: var(--text); }
 #steps li.current .mark { border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite; }
+
+/* Vendors in the settings form, and the box's own settings. */
+#vendors { display: flex; flex-direction: column; gap: 12px; }
+#vendors .vendor { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+#vendors .vendor .head { display: flex; flex-direction: row; align-items: flex-end; gap: 12px; }
+#vendors .vendor .head > div { flex: 1; }
+#vendors input, #box-hosts { width: 100%; }
+#add-vendor { align-self: flex-start; }
+#new-box { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
+#new-box .segments, #new-box .actions { display: flex; flex-direction: row; align-self: flex-start; }
+#new-box .actions { gap: 8px; }
+#retry-password-row { display: flex; flex-direction: column; gap: 6px; max-width: 360px; }
+#retry-password-row[hidden] { display: none; }
+#vendor-failures { display: flex; flex-direction: column; gap: 12px; }
+#vendor-failures ul { padding-left: 18px; overflow-wrap: anywhere; }
+#vendor-failures[hidden], #new-box[hidden] { display: none; }
