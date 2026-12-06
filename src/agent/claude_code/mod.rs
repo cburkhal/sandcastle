@@ -74,14 +74,23 @@ impl Agent for ClaudeCode {
     }
 
     fn login(&self) -> Option<Login> {
+        // Remote Control asks once whether to enable it and keeps the answer
+        // in the home volume; the box has no keyboard, so it is asked here.
+        // The INT trap lets Ctrl-C end Remote Control without ending this
+        // script (a trap with a command is reset to default in children).
         let script = format!(
-            "cd {repo} || exit 1\n\
-             echo 'Step 1 of 2: log in with your Claude subscription (Pro or Max), not an API key.'\n\
+            "trap 'true' INT\n\
+             cd {repo} || exit 1\n\
+             echo 'Step 1 of 3: log in with your Claude subscription (Pro or Max), not an API key.'\n\
              claude auth login || exit 1\n\
              echo\n\
-             echo 'Step 2 of 2: Claude Code starts once in the box folder. Confirm the folder if it asks,'\n\
-             echo 'then type /exit. Afterwards the box starts Remote Control by itself.'\n\
+             echo 'Step 2 of 3: Claude Code starts once in the box folder. Confirm the folder if it asks,'\n\
+             echo 'then type /exit.'\n\
              claude\n\
+             echo\n\
+             echo 'Step 3 of 3: Remote Control starts once. Answer y when it asks to enable it.'\n\
+             echo 'When it shows that it is ready, press Ctrl-C. Afterwards the box starts it by itself.'\n\
+             claude remote-control\n\
              test -s {CREDENTIALS} && touch {READY} && echo 'Done. You can close this window.'\n",
             repo = self.repo_dir()
         );
@@ -199,6 +208,13 @@ mod tests {
         let output = "Ready: https://claude.ai/code?environment=env_01Ab\n\
                       Session: https://claude.ai/code/session_01XyZ.\n";
         assert_eq!(ClaudeCode.session_url(output).as_deref(), Some("https://claude.ai/code/session_01XyZ"));
+    }
+
+    #[test]
+    fn the_login_asks_the_remote_control_question_on_a_terminal() {
+        let script = &ClaudeCode.login().unwrap().command[2];
+        assert!(script.starts_with("trap 'true' INT"));
+        assert!(script.find("claude remote-control").unwrap() < script.find(READY).unwrap());
     }
 
     #[test]
