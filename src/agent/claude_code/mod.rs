@@ -136,7 +136,11 @@ impl Agent for ClaudeCode {
             env: vec![
                 ("HOME".to_string(), HOME.to_string()),
                 ("DISABLE_AUTOUPDATER".to_string(), "1".to_string()),
-                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(), "1".to_string()),
+                // Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it also turns
+                // off the feature flags Remote Control needs (first test on
+                // the Mac, 2026-12-06). Telemetry hosts stay refused anyway.
+                ("DISABLE_TELEMETRY".to_string(), "1".to_string()),
+                ("DISABLE_ERROR_REPORTING".to_string(), "1".to_string()),
             ],
         }
     }
@@ -162,6 +166,12 @@ mod tests {
         let files = ClaudeCode.config(None, &[], "RULES");
         assert!(files[0].content.contains("disableBypassPermissionsMode"));
         assert_eq!((files[1].name, files[1].content.as_str()), ("CLAUDE.md", "RULES"));
+    }
+
+    #[test]
+    fn feature_flags_stay_on_for_remote_control() {
+        let launch = ClaudeCode.launch("", ("192.168.128.1", 4181));
+        assert!(!launch.env.iter().any(|(name, _)| name == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
     }
 
     #[test]

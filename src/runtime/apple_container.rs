@@ -142,6 +142,26 @@ fn exec_output(output: Output) -> ExecOutput {
     }
 }
 
+/// Text without terminal colour codes (`ESC [ ... letter`), for showing a
+/// box's output in the app and in error messages.
+fn without_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Parse the output of `container inspect <name>`.
 fn parse_inspect(json: &str) -> Result<BoxStatus> {
     let value: Value = serde_json::from_str(json).context("unexpected `container inspect` output")?;
@@ -344,6 +364,7 @@ impl SandboxRuntime for AppleContainer {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let text = without_ansi(&text);
         let all: Vec<&str> = text.lines().collect();
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
@@ -351,6 +372,13 @@ impl SandboxRuntime for AppleContainer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn box_output_loses_its_colour_codes() {
+        assert_eq!(without_ansi("\u{1b}[0m\u{1b}[31mError: x\u{1b}[0m"), "Error: x");
+        assert_eq!(without_ansi("plain [text]"), "plain [text]");
+    }
+
     use super::*;
 
     #[test]
