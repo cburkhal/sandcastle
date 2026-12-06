@@ -6,9 +6,10 @@
 //! stop. The CLI opens one session per `up`; the app keeps one while it runs.
 //! Dropping the session drops the secrets and removes all firewall rules.
 
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 
 use super::config::{self, Config};
 use super::lifecycle::App;
@@ -18,11 +19,20 @@ use crate::secrets::{Resolver, Secret, SecretStore};
 
 pub struct Session {
     pub config: Config,
-    /// The LLM gateway, with the URL already resolved.
-    pub llm_base_url: String,
-    pub llm_key: Secret,
+    /// Every vendor's gateway, read at unlock: the URL resolved and the key,
+    /// or why it could not be read. A failed vendor does not stop the
+    /// session; only boxes that use it cannot start.
+    /// Behind a lock so a retry can refill it while boxes run.
+    gateways: Mutex<Gateways>,
     /// `None`: no firewall rules (testing without root).
     firewall: Option<Mutex<Firewall>>,
+}
+
+type Gateways = BTreeMap<String, Result<Arc<Gateway>, String>>;
+
+pub struct Gateway {
+    pub base_url: String,
+    pub key: Secret,
 }
 
 /// What opening a session is waiting for, for a front end that shows it.
@@ -47,8 +57,35 @@ impl Step {
 /// front end with its own dialog knows whether to ask for it.
 pub fn needs_store_password(cx: &App, store: &dyn SecretStore) -> Result<bool> {
     let config = config::load(cx.home)?;
+    Ok(uses_store(&config, store))
+}
+
+fn uses_store(config: &Config, store: &dyn SecretStore) -> bool {
     let prefix = format!("{}://", store.scheme());
-    Ok(config.llm.is_some_and(|llm| llm.base_url.starts_with(&prefix) || llm.api_key.starts_with(&prefix)))
+    config.vendors().values().any(|llm| llm.base_url.starts_with(&prefix) || llm.api_key.starts_with(&prefix))
+}
+
+/// Read every vendor's URL and key. Only unlocking the store is fatal.
+fn read_gateways(config: &Config, store: &mut dyn SecretStore) -> Result<Gateways> {
+    let vendors = config.vendors();
+    let uses_store = uses_store(config, store);
+    let mut resolver = Resolver::new(store);
+    if uses_store {
+        resolver.unlock("the LLM keys")?;
+    }
+    Ok(vendors
+        .into_iter()
+        .map(|(name, llm)| {
+            let gateway = resolver
+                .plain_or_reference(&llm.base_url, &format!("the gateway URL of vendor {name}"))
+                .and_then(|base_url| {
+                    let key = resolver.secret(&llm.api_key, &format!("the key of vendor {name}"))?;
+                    Ok(Arc::new(Gateway { base_url, key }))
+                })
+                .map_err(|error| format!("{error:#}"));
+            (name, gateway)
+        })
+        .collect())
 }
 
 impl Session {
@@ -57,17 +94,20 @@ impl Session {
     /// shows it; the terminal prompts explain themselves.
     pub fn open(cx: &App, store: &mut dyn SecretStore, sudo: Option<Prompt>, progress: &dyn Fn(Step)) -> Result<Self> {
         let config = config::load(cx.home)?;
-        let llm = config.llm.as_ref().ok_or_else(|| {
-            anyhow!("no LLM gateway configured: add [llm] base_url to {}", config::path(cx.home).display())
-        })?;
+        if config.vendors().is_empty() {
+            return Err(anyhow!(
+                "no LLM gateway configured: add a vendor in the app's settings, or [vendors.<name>] to {}",
+                config::path(cx.home).display()
+            ));
+        }
 
         let firewall = match sudo {
             Some(prompt) => {
-                if !firewall::anchor_configured()? {
-                    bail!("{} lacks sandcastle's anchor line; run `sandcastle init`", firewall::PF_CONF);
-                }
+                // A missing line (first run, or removed by a macOS update) is
+                // added by the helper under the same prompt.
+                let add_anchor = !firewall::anchor_configured()?;
                 progress(Step::Sudo);
-                let mut firewall = Firewall::start(prompt)?;
+                let mut firewall = Firewall::start(prompt, add_anchor)?;
                 // Boxes an earlier, crashed run left blocked: once a box is
                 // gone its rules can go. A box that still runs stays blocked.
                 for name in firewall.blocked()? {
@@ -81,10 +121,45 @@ impl Session {
         };
 
         progress(Step::Secrets);
-        let mut resolver = Resolver::new(store);
-        let llm_base_url = resolver.plain_or_reference(&llm.base_url, "the LLM gateway URL")?;
-        let llm_key = resolver.secret(&llm.api_key, "the LLM key")?;
-        Ok(Session { config, llm_base_url, llm_key, firewall })
+        let gateways = Mutex::new(read_gateways(&config, store)?);
+        Ok(Session { config, gateways, firewall })
+    }
+
+    /// Read the vendors from the config file and every key again, for
+    /// vendors that failed, were fixed or were added since. Asks for the
+    /// store's password again. Running boxes keep what they started with;
+    /// the rest of the config (allowlist, limits) stays as it was at unlock.
+    pub fn reload_vendors(&self, cx: &App, store: &mut dyn SecretStore) -> Result<()> {
+        let config = config::load(cx.home)?;
+        let gateways = read_gateways(&config, store)?;
+        *self.gateways.lock().map_err(|_| anyhow!("the session is in a broken state"))? = gateways;
+        Ok(())
+    }
+
+    fn gateways(&self) -> std::sync::MutexGuard<'_, Gateways> {
+        // Only plain inserts happen under this lock; a poisoned one still holds a whole map.
+        self.gateways.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Vendors whose URL or key could not be read, with the reason.
+    pub fn failed_vendors(&self) -> Vec<(String, String)> {
+        self.gateways()
+            .iter()
+            .filter_map(|(name, gateway)| gateway.as_ref().err().map(|error| (name.clone(), error.clone())))
+            .collect()
+    }
+
+    pub fn vendor_names(&self) -> Vec<String> {
+        self.gateways().keys().cloned().collect()
+    }
+
+    /// The gateway of `vendor`, or why a box using it cannot start.
+    pub fn gateway(&self, vendor: &str) -> Result<Arc<Gateway>> {
+        match self.gateways().get(vendor) {
+            Some(Ok(gateway)) => Ok(Arc::clone(gateway)),
+            Some(Err(error)) => Err(anyhow!("vendor {vendor} could not be read at unlock: {error}")),
+            None => Err(anyhow!("there is no vendor named {vendor}; pick another one for this box")),
+        }
     }
 
     pub fn has_firewall(&self) -> bool {

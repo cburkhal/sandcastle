@@ -6,7 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::{Agent, ConfigFile, ImageSource, Launch};
+use super::{Agent, ConfigFile, ImageSource, Launch, WebUi};
 
 /// Must match `OPENCODE_VERSION` in the Containerfile.
 const VERSION: &str = "2.2.7";
@@ -18,11 +18,24 @@ const INSTRUCTIONS_NAME: &str = "instructions.md";
 pub struct OpenCode;
 
 impl Agent for OpenCode {
+    fn kind(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn title(&self) -> &'static str {
+        "OpenCode"
+    }
+
     fn image(&self) -> ImageSource {
         ImageSource {
             tag: format!("sandcastle-opencode:{VERSION}"),
             containerfile: include_str!("Containerfile"),
+            files: Vec::new(),
         }
+    }
+
+    fn web_ui(&self) -> Option<WebUi> {
+        Some(WebUi { port: UI_PORT, health_path: "/", api_user: "opencode" })
     }
 
     fn uid(&self) -> u32 {
@@ -41,7 +54,8 @@ impl Agent for OpenCode {
         CONFIG_DIR
     }
 
-    fn config(&self, llm_base_url: &str, models: &[String], instructions: &str) -> Vec<ConfigFile> {
+    fn config(&self, llm_base_url: Option<&str>, models: &[String], instructions: &str) -> Vec<ConfigFile> {
+        let llm_base_url = llm_base_url.unwrap_or_default();
         let models: Map<String, Value> = models.iter().map(|id| (id.clone(), json!({}))).collect();
         let config = json!({
             "$schema": "https://opencode.ai/config.json",
@@ -72,14 +86,6 @@ impl Agent for OpenCode {
         ]
     }
 
-    fn ui_port(&self) -> u16 {
-        UI_PORT
-    }
-
-    fn health_path(&self) -> &str {
-        "/"
-    }
-
     /// The newest session, or a new one if the box has none. The web UI's
     /// start page is empty until the user finds the small "+"; a session URL
     /// opens the chat directly. URL form checked against 2.2.7:
@@ -105,11 +111,7 @@ impl Agent for OpenCode {
         }
     }
 
-    fn api_user(&self) -> &str {
-        "opencode"
-    }
-
-    fn launch(&self, password: &str, wait_for: (&str, u16)) -> Launch {
+    fn launch(&self, password: &str, wait_for: (&str, u16), _label: &str) -> Launch {
         let (host, port) = wait_for;
         // bash's /dev/tcp needs no extra tool in the image. Host and port come
         // from sandcastle (an address and a number), never from the repo.
@@ -141,14 +143,14 @@ mod tests {
 
     #[test]
     fn password_is_passed_by_environment_not_by_argument() {
-        let launch = OpenCode.launch("s3cret", ("192.168.128.1", 4180));
+        let launch = OpenCode.launch("s3cret", ("192.168.128.1", 4180), "x");
         assert!(!launch.command.iter().any(|arg| arg.contains("s3cret")));
         assert!(launch.env.contains(&("OPENCODE_SERVER_PASSWORD".into(), "s3cret".into())));
     }
 
     #[test]
     fn agent_waits_for_the_relay_before_it_starts() {
-        let launch = OpenCode.launch("pw", ("192.168.128.1", 4180));
+        let launch = OpenCode.launch("pw", ("192.168.128.1", 4180), "x");
         let script = &launch.command[2];
         let wait = script.find("/dev/tcp/192.168.128.1/4180").unwrap();
         let cd = script.find("cd /workspace/repo").unwrap();
@@ -175,7 +177,7 @@ mod tests {
 
     #[test]
     fn config_points_at_the_relay_and_holds_no_real_key() {
-        let files = OpenCode.config("http://192.168.128.1:4180/v1", &["a/one".into(), "b/two".into()], "RULES");
+        let files = OpenCode.config(Some("http://192.168.128.1:4180/v1"), &["a/one".into(), "b/two".into()], "RULES");
         assert_eq!((files[1].name, files[1].content.as_str()), ("instructions.md", "RULES"));
         let file = &files[0];
         let json: Value = serde_json::from_str(&file.content).unwrap();

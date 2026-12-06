@@ -1,6 +1,6 @@
 [package]
 name = "sandcastle"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "One OpenCode instance per Git repo, each in its own Apple container VM"
 license = "MIT"
@@ -22,3 +22,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync"] }
 toml = "0.8"
+# Same major as the one `toml` uses, so the lock file gains no new crate.
+toml_edit = "0.22"

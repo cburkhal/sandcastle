@@ -32,7 +32,8 @@ pub struct LlmRelay {
 
 impl LlmRelay {
     pub fn new(base_url: &str, key: &Secret, log: Log) -> Result<Self> {
-        let base = base_url.trim_end_matches('/').to_string();
+        // Also for a URL written into the config by hand.
+        let base = crate::core::config::without_v1(base_url).to_string();
         let uri: Uri = base.parse().with_context(|| format!("invalid LLM base URL {base}"))?;
         // Plain HTTP would send the key in the clear. It is only accepted for a
         // gateway on this Mac itself, where nothing leaves the machine.

@@ -10,7 +10,10 @@
 <nav aria-label="Boxes">
   <div class="brand">
     <span class="name">sandcastle <span id="version" class="label"></span></span>
-    <button id="add" class="icon" aria-label="Add a folder" disabled>+</button>
+    <span class="actions">
+      <button id="open-settings" class="icon" aria-label="Settings" aria-pressed="false">⚙</button>
+      <button id="add" class="icon" aria-label="Add a folder" disabled>+</button>
+    </span>
   </div>
   <p class="label">Boxes</p>
   <div id="boxes"></div>
@@ -32,16 +35,84 @@
   <ul id="notices" role="status"></ul>
   <p id="busy" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
 
+  <section id="vendor-failures" class="waiting" hidden>
+    <div>
+      <h2>Some vendors could not be read</h2>
+      <p>Boxes that use them cannot start; the others work as usual. If a reference is wrong, fix it in Settings first. Retry reads the vendors from Settings and every key again.</p>
+    </div>
+    <ul id="vendor-failure-list"></ul>
+    <div id="retry-password-row">
+      <label for="retry-password">Bitwarden master password</label>
+      <input id="retry-password" type="password" autocomplete="off">
+    </div>
+    <div class="actions">
+      <button id="vendor-retry" class="primary">Retry</button>
+      <button id="vendor-continue">Continue without them</button>
+    </div>
+  </section>
+
+  <form id="new-box" hidden novalidate>
+    <h1>New box</h1>
+    <p id="new-box-folder" class="mono"></p>
+    <h2 id="new-box-vendor-title">Runs with</h2>
+    <div id="new-box-vendors" class="segments" role="group" aria-labelledby="new-box-vendor-title"></div>
+    <p id="new-box-hint" class="hint">A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.</p>
+    <div class="actions">
+      <button class="primary" type="submit">Start box</button>
+      <button id="new-box-cancel" type="button">Cancel</button>
+    </div>
+  </form>
+
   <section id="setup" hidden>
     <div class="row">
       <div>
         <h1>Set up sandcastle</h1>
-        <p>These must be in place before sandcastle can unlock. Tools are installed in Terminal: copy the command, open Terminal, paste. This list checks again every few seconds.</p>
+        <p>These must be in place before sandcastle can unlock. Apple container installs with one button; other tools in Terminal: Copy and open Terminal, then paste. This list checks again every few seconds.</p>
       </div>
       <button id="check-again">Check again</button>
     </div>
     <ol id="requirements"></ol>
   </section>
+
+  <form id="settings" hidden novalidate>
+    <div class="heading">
+      <h1>Settings</h1>
+      <p class="hint">Saved to ~/.config/sandcastle/config.toml. Other lines in that file stay as they are.</p>
+    </div>
+    <fieldset>
+      <legend>Vendors</legend>
+      <p class="hint">The LLM gateways the agent's model requests go to; each box uses one. The key reference says where the key is in your vault, never the key itself. Keys are read when you unlock.</p>
+      <div id="vendors"></div>
+      <button id="add-vendor" type="button">Add vendor</button>
+    </fieldset>
+    <fieldset>
+      <legend>Hosts boxes may reach</legend>
+      <div>
+        <label for="egress">One host per line, exact names</label>
+        <textarea id="egress" rows="5" spellcheck="false" aria-describedby="egress-hint egress-warning"></textarea>
+        <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
+        <p id="egress-warning" class="warning" hidden></p>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Limits for each box</legend>
+      <div class="pair">
+        <div>
+          <label for="cpus">CPUs</label>
+          <input id="cpus" type="number" min="1" step="1">
+        </div>
+        <div>
+          <label for="memory">Memory</label>
+          <input id="memory" spellcheck="false" placeholder="4G">
+        </div>
+      </div>
+    </fieldset>
+    <p id="settings-note" class="hint">Changes apply to boxes started after saving. A new or changed vendor takes effect at the next unlock, or after Retry.</p>
+    <div class="actions">
+      <button id="settings-save" class="primary" type="submit">Save</button>
+      <button id="settings-close" type="button">Close</button>
+    </div>
+  </form>
 
   <form id="unlock" hidden>
     <h1>Unlock sandcastle</h1>
@@ -69,9 +140,13 @@
         <p id="box-repo" class="mono"></p>
       </div>
       <div class="actions">
+        <button id="claude-login" class="decide" hidden>Log in to Claude</button>
         <button id="chat" class="primary">Open chat</button>
+        <button id="claude-terminal" hidden>Claude in Terminal</button>
       </div>
     </header>
+    <p id="terminal-note" class="hint" role="status" hidden></p>
+    <ol id="login-steps" aria-label="Login steps" hidden></ol>
     <section id="waiting" class="waiting" hidden>
       <div>
         <h2>Waiting for you</h2>
@@ -101,6 +176,21 @@
       </div>
       <p id="push-mode-text" class="hint"></p>
       <p id="push-warning" class="problem" hidden>Without review, CI that runs on pushes runs the agent's code with the secrets its workflows have.</p>
+
+      <div id="box-vendor-part">
+        <h2 id="box-vendor-title">Vendor</h2>
+        <div id="box-vendor" class="segments" role="group" aria-labelledby="box-vendor-title"></div>
+        <p id="box-vendor-text" class="hint"></p>
+      </div>
+
+      <h2>Extra hosts for this box</h2>
+      <label for="box-hosts">On top of the hosts in Settings. One per line, exact names.</label>
+      <textarea id="box-hosts" rows="3" spellcheck="false" aria-describedby="box-hosts-warning"></textarea>
+      <p id="box-hosts-warning" class="warning" hidden></p>
+      <div class="row">
+        <p class="hint">Applies when the box starts next.</p>
+        <button id="box-hosts-save">Save hosts</button>
+      </div>
     </section>
 
     <section id="danger" class="danger">
