@@ -126,6 +126,22 @@ pub enum LoginOutcome {
 }
 
 impl Bitwarden {
+    /// Refresh the local copy of the vault. `bw` downloads it at login and
+    /// never again on its own, so items added later were "Not found."
+    /// Offline, the old copy is still usable: a failure is reported, not fatal.
+    fn sync(&self) {
+        let Some(session) = &self.session else { return };
+        let synced = Command::new(BIN)
+            .arg("sync")
+            .env("BW_SESSION", session.expose())
+            .env("BW_NOINTERACTION", "true")
+            .stdin(Stdio::null())
+            .output();
+        if !matches!(synced, Ok(ref output) if output.status.success()) {
+            eprintln!("Note: could not sync the Bitwarden vault; using the copy from the last sync.");
+        }
+    }
+
     /// The vault server the CLI talks to; `bw status` reports none for the
     /// default (bitwarden.com).
     pub fn server(&self) -> Result<String> {
@@ -232,6 +248,7 @@ impl SecretStore for Bitwarden {
         // `bw` leaves the cursor on the prompt line.
         println!();
         self.session = Some(Secret::new(session.trim().to_string()));
+        self.sync();
         Ok(())
     }
 

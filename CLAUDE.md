@@ -123,7 +123,7 @@ Why the login stays (even though "all is local"): an unauthenticated OpenCode se
 
 ### 2.4 Secrets flow
 
-1. `sandcastle up` checks `bw status`. If not logged in, it logs in: with the API key from the macOS Keychain entries `bitwarden-client-id` and `bitwarden-client-secret` if they exist (see `README.md`), otherwise interactively. If locked, it runs `bw unlock` interactively and keeps `BW_SESSION` in memory for that one command only.
+1. `sandcastle up` checks `bw status`. If not logged in, it logs in: with the API key from the macOS Keychain entries `bitwarden-client-id` and `bitwarden-client-secret` if they exist (see `README.md`), otherwise interactively. If locked, it runs `bw unlock` interactively and keeps `BW_SESSION` in memory for that one command only. After unlocking it runs `bw sync`: `bw` downloads the vault only at login, so items added later were not found (2026-12-06). Offline, the last copy is used.
 2. Resolves every reference in the config (`bitwarden://<item>/<field>` with field `password`, `username`, `uri` or `notes`; `env://NAME` for an environment variable) and hands the values to the relay in memory. `[llm] api_key` must be a reference; `base_url` may be one. In the owner's vault the item is a Login with the gateway URL in the website field and the key in the password field.
 3. The box gets only a dummy key and the relay's address.
 4. `sandcastle down` stops the relay; the key is gone.
