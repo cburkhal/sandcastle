@@ -16,7 +16,7 @@ Environment: macOS 27.0.1 (26A434), arm64, Apple `container` 1.7.1 (commit a15b4
 | 8 | Non-root user reads the `.git` mount and writes the volumes | `08-uid-mapping.sh` | **pass**, with the volume ownership fix (2026-11-12) |
 | 9 | pf rule: box reaches only the relay on the host (added after item 1) | `09-pf-host-isolation.sh` | **pass** (2026-11-12, run by the owner, needs sudo) |
 | 10 | Claude Code with the subscription in a box, through Remote Control (added 2026-12-06) | `10-claude-code.sh` | passed, except the file check (script bug, fixed) |
-| 11 | One Claude login per Mac: a `setup-token` token instead of a login per box (added 2026-12-06) | `11-claude-token.sh` | not run yet |
+| 11 | One Claude login per Mac: a `setup-token` token instead of a login per box (added 2026-12-06) | `11-claude-token.sh` | failed: Remote Control refuses the token; one login per box |
 
 All nine items pass.
 
@@ -248,11 +248,13 @@ What it means for a Claude Code box:
 - Telemetry (Datadog) and `raw.githubusercontent.com` can stay refused. The script now sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which should stop most of them.
 - The subscription token sits in the box, unlike the LLM key in the OpenCode box. An injected prompt can read it. It can leave only through allowlisted hosts, but `api.anthropic.com` is one, and the token works anywhere. Accepted for the spike; needs an owner decision before it is built.
 
-## Item 11: one Claude login per Mac (not run yet)
+## Item 11: one Claude login per Mac (run 2026-12-06: no)
 
 Follows item 10. `claude setup-token` makes a long-lived subscription token. If Claude Code and Remote Control work with only that token (`CLAUDE_CODE_OAUTH_TOKEN`), sandcastle keeps it in Bitwarden, reads it at unlock like the vendor keys, and no box needs its own login. If Remote Control refuses it, each box logs in once (item 10).
 
 Run: `spike/11-claude-token.sh`. Three interactive steps: `setup-token` in a box, pasting the token into a hidden prompt, Remote Control from the phone or browser. It also repeats the file check from item 10, and allows only `api.anthropic.com` and `platform.claude.com`.
+
+Result (owner, 2026-12-06): Remote Control refuses the token: "Remote Control requires a full-scope login token. Long-lived tokens (from `claude setup-token` or CLAUDE_CODE_OAUTH_TOKEN) are limited to inference-only for security reasons. Run `claude auth login` to use Remote Control." So a Claude Code box driven through Remote Control needs its own full login (item 10), stored in its home volume; one login per Mac is not possible. The token in the box is full scope, not inference only, which is the risk the owner accepted after item 10.
 
 ## How to run the rest
 
