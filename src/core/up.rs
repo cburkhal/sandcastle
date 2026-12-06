@@ -188,7 +188,11 @@ impl RunningBox {
     pub fn open_url(&self, cx: &App) -> Result<String> {
         let agent = cx.agent(Some(&self.agent))?;
         match agent.remote_url() {
-            Some(url) if self.ui.is_none() => Ok(url.to_string()),
+            Some(url) if self.ui.is_none() => {
+                // Straight to the session when the box printed its link.
+                let output = cx.runtime.logs(&self.name, 2000).unwrap_or_default();
+                Ok(agent.session_url(&output).unwrap_or_else(|| url.to_string()))
+            }
             _ => self.login_url(cx),
         }
     }
@@ -554,7 +558,8 @@ fn box_spec(
 ) -> BoxSpec {
     let gateway = gateway.to_string();
     // The egress port is the relay's last to listen (see `serve`).
-    let launch = agent.launch(password, (&gateway, EGRESS_PORT));
+    let label = record.repo.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| record.name.clone());
+    let launch = agent.launch(password, (&gateway, EGRESS_PORT), &label);
     let proxy = format!("http://{gateway}:{EGRESS_PORT}");
 
     let mut spec = BoxSpec::new(&record.name, image);

@@ -23,6 +23,7 @@ const VERSION: &str = "2.1.337";
 /// `CLAUDE.md`, which the agent cannot change.
 const CONFIG_DIR: &str = "/etc/claude-code";
 const HOME: &str = "/home/agent";
+const REMOTE_URL: &str = "https://claude.ai/code";
 /// Written by the login command once the login and the first start in the
 /// box's folder are done; the entrypoint waits for it.
 const READY: &str = "/home/agent/.sandcastle-login-done";
@@ -56,7 +57,20 @@ impl Agent for ClaudeCode {
     }
 
     fn remote_url(&self) -> Option<&'static str> {
-        Some("https://claude.ai/code")
+        Some(REMOTE_URL)
+    }
+
+    /// Remote Control prints where it can be reached: a session
+    /// (`https://claude.ai/code/session_...`) or its environment
+    /// (`https://claude.ai/code?environment=env_...`). The newest one wins.
+    fn session_url(&self, output: &str) -> Option<String> {
+        output
+            .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
+            .map(|word| word.trim_end_matches(['.', ',', ';', ':']))
+            .filter(|word| word.len() > REMOTE_URL.len() + 1 && word.starts_with(REMOTE_URL))
+            .filter(|word| matches!(word.as_bytes()[REMOTE_URL.len()], b'/' | b'?'))
+            .find(|word| word[REMOTE_URL.len() + 1..].chars().all(|c| c.is_ascii_alphanumeric() || "_-=&/".contains(c)))
+            .map(str::to_string)
     }
 
     fn login(&self) -> Option<Login> {
@@ -115,7 +129,7 @@ impl Agent for ClaudeCode {
         ]
     }
 
-    fn launch(&self, _password: &str, wait_for: (&str, u16)) -> Launch {
+    fn launch(&self, _password: &str, wait_for: (&str, u16), label: &str) -> Launch {
         let (host, port) = wait_for;
         // Remote Control needs a terminal; `script` (util-linux, in the base
         // image) gives it one. `script` ends the session when its input
@@ -135,6 +149,9 @@ impl Agent for ClaudeCode {
             command: vec!["bash".into(), "-c".into(), script],
             env: vec![
                 ("HOME".to_string(), HOME.to_string()),
+                // Session names in the Claude app start with the folder
+                // name instead of the box's host name.
+                ("CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".to_string(), label.to_string()),
                 ("DISABLE_AUTOUPDATER".to_string(), "1".to_string()),
                 // Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it also turns
                 // off the feature flags Remote Control needs (first test on
@@ -170,13 +187,29 @@ mod tests {
 
     #[test]
     fn feature_flags_stay_on_for_remote_control() {
-        let launch = ClaudeCode.launch("", ("192.168.128.1", 4181));
+        let launch = ClaudeCode.launch("", ("192.168.128.1", 4181), "my-repo");
         assert!(!launch.env.iter().any(|(name, _)| name == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
     }
 
     #[test]
+    fn the_newest_session_link_wins() {
+        assert_eq!(ClaudeCode.session_url("no link here"), None);
+        assert_eq!(ClaudeCode.session_url("see https://claude.ai/code for all"), None);
+        assert_eq!(ClaudeCode.session_url("evil https://claude.ai/code.example.com/x"), None);
+        let output = "Ready: https://claude.ai/code?environment=env_01Ab\n\
+                      Session: https://claude.ai/code/session_01XyZ.\n";
+        assert_eq!(ClaudeCode.session_url(output).as_deref(), Some("https://claude.ai/code/session_01XyZ"));
+    }
+
+    #[test]
+    fn sessions_are_named_after_the_folder() {
+        let launch = ClaudeCode.launch("", ("192.168.128.1", 4181), "my-repo");
+        assert!(launch.env.contains(&("CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".to_string(), "my-repo".to_string())));
+    }
+
+    #[test]
     fn remote_control_starts_after_the_relay_and_the_login() {
-        let script = &ClaudeCode.launch("", ("192.168.128.1", 4181)).command[2];
+        let script = &ClaudeCode.launch("", ("192.168.128.1", 4181), "my-repo").command[2];
         let relay = script.find("/dev/tcp/192.168.128.1/4181").unwrap();
         let login = script.find(READY).unwrap();
         assert!(relay < login && login < script.find("claude remote-control").unwrap());

@@ -111,7 +111,7 @@ impl Agent for OpenCode {
         }
     }
 
-    fn launch(&self, password: &str, wait_for: (&str, u16)) -> Launch {
+    fn launch(&self, password: &str, wait_for: (&str, u16), _label: &str) -> Launch {
         let (host, port) = wait_for;
         // bash's /dev/tcp needs no extra tool in the image. Host and port come
         // from sandcastle (an address and a number), never from the repo.
@@ -143,14 +143,14 @@ mod tests {
 
     #[test]
     fn password_is_passed_by_environment_not_by_argument() {
-        let launch = OpenCode.launch("s3cret", ("192.168.128.1", 4180));
+        let launch = OpenCode.launch("s3cret", ("192.168.128.1", 4180), "x");
         assert!(!launch.command.iter().any(|arg| arg.contains("s3cret")));
         assert!(launch.env.contains(&("OPENCODE_SERVER_PASSWORD".into(), "s3cret".into())));
     }
 
     #[test]
     fn agent_waits_for_the_relay_before_it_starts() {
-        let launch = OpenCode.launch("pw", ("192.168.128.1", 4180));
+        let launch = OpenCode.launch("pw", ("192.168.128.1", 4180), "x");
         let script = &launch.command[2];
         let wait = script.find("/dev/tcp/192.168.128.1/4180").unwrap();
         let cd = script.find("cd /workspace/repo").unwrap();

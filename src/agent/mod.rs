@@ -84,6 +84,11 @@ pub trait Agent: Send + Sync {
     fn remote_url(&self) -> Option<&'static str> {
         None
     }
+    /// A link straight to the agent's running session, found in the box's
+    /// output, when the agent prints one.
+    fn session_url(&self, _output: &str) -> Option<String> {
+        None
+    }
     /// The agent's own login, if it needs one.
     fn login(&self) -> Option<Login> {
         None
@@ -119,10 +124,11 @@ pub trait Agent: Send + Sync {
         "/".to_string()
     }
     /// Process and environment. `password` protects the agent's web UI and
-    /// API, if it has one; only the relay knows it. The agent must not start before `wait_for` (host, port)
+    /// API, if it has one; only the relay knows it. `label` names the box
+    /// for the owner (the folder name), for agents that show one. The agent must not start before `wait_for` (host, port)
     /// accepts connections: the box runs before the relay can listen. By then
     /// the clone in [`Agent::repo_dir`] exists, and the agent starts in it.
     /// Programs in the `bin` folder of [`Agent::config_dir`] must be on the
     /// agent's `PATH`: sandcastle puts its Git helper there.
-    fn launch(&self, password: &str, wait_for: (&str, u16)) -> Launch;
+    fn launch(&self, password: &str, wait_for: (&str, u16), label: &str) -> Launch;
 }
