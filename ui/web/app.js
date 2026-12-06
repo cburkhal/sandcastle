@@ -402,7 +402,6 @@ function loginForm() {
     ["self", "Self-hosted"],
   ], (value) => { server = value; selfHosted.hidden = value !== "self"; });
 
-  let kind = "password";
   const email = make("input", { type: "email", autocomplete: "username", spellcheck: false });
   const password = make("input", { type: "password", autocomplete: "off" });
   const method = make("select");
@@ -412,32 +411,21 @@ function loginForm() {
   codeRow.append(field("Two-step method", method), field("Code", code));
   const codeHint = make("p", { className: "warning", textContent:
     "Bitwarden asks for a code: from your authenticator app, or the one it just emailed you. "
-    + "If the email says new-device verification, log in with an API key instead: the Bitwarden CLI takes that code only in a terminal." });
+    + "If the email is a new-device verification, the Bitwarden CLI takes that code only in Terminal: run bw login there "
+    + "(the server is already set) and click Check again." });
   const codeBlock = make("div");
   codeBlock.append(codeRow, codeHint);
   codeBlock.hidden = true;
   const withPassword = make("div");
   withPassword.append(field("Email", email), field("Master password", password, "Sent to the Bitwarden CLI once and not kept."), codeBlock);
 
-  const clientId = make("input", { autocomplete: "off", spellcheck: false, placeholder: "user.…" });
-  const clientSecret = make("input", { type: "password", autocomplete: "off" });
-  const withKey = make("div");
-  withKey.append(field("client_id", clientId), field("client_secret", clientSecret,
-    "From the Bitwarden web vault: Settings, Security, Keys, View API key. Needs no two-step code."));
-  withKey.hidden = true;
-  const kinds = segments("How to log in", [["password", "Email and password"], ["api_key", "API key"]], (value) => {
-    kind = value;
-    withPassword.hidden = value !== "password";
-    withKey.hidden = value !== "api_key";
-  });
 
   const submit = make("button", { type: "submit", className: "primary", textContent: "Log in" });
   const status = inlineStatus();
   const actions = make("div", { className: "actions" });
   actions.append(submit, status.line);
-  form.append(field("Server", servers.group), selfHosted, kinds.group, withPassword, withKey, actions);
+  form.append(field("Server", servers.group), selfHosted, withPassword, actions);
   servers.pick(server);
-  kinds.pick(kind);
   // Start from the server the CLI is set to.
   invoke("secrets_server").then((current) => {
     if (current === "https://vault.bitwarden.com" || current === "https://vault.bitwarden.eu") servers.pick(current);
@@ -447,9 +435,7 @@ function loginForm() {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const target = server === "self" ? serverUrl.value.trim() : server;
-    const loginForm = kind === "password"
-      ? { kind, email: email.value, password: password.value, method: Number(method.value), code: codeBlock.hidden ? null : code.value }
-      : { kind, client_id: clientId.value, client_secret: clientSecret.value };
+    const loginForm = { email: email.value, password: password.value, method: Number(method.value), code: codeBlock.hidden ? null : code.value };
     let outcome = null;
     const host = target.replace(/^https:\/\//, "");
     const controls = [...form.querySelectorAll("input, select, button")];
@@ -466,7 +452,6 @@ function loginForm() {
       return;
     }
     password.value = "";
-    clientSecret.value = "";
     code.value = "";
     addNotices(["The Bitwarden CLI is logged in. Your vault stays locked until you unlock sandcastle."]);
     await run({ busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" }, () => invoke("check_again"));

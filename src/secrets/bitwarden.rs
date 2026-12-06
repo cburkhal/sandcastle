@@ -108,14 +108,13 @@ fn keychain(service: &str) -> Option<Secret> {
 pub const SERVER_US: &str = "https://vault.bitwarden.com";
 pub const SERVER_EU: &str = "https://vault.bitwarden.eu";
 
-/// How a front end without a terminal logs the CLI in.
-pub enum Login {
-    /// Email and master password, with a two-step code once the server asks
-    /// for one. `method` is Bitwarden's number: 0 authenticator app, 1 email,
-    /// 3 YubiKey.
-    Password { email: String, password: Secret, two_step: Option<(u8, String)> },
-    /// A personal API key: no two-step code and no new-device check.
-    ApiKey { client_id: String, client_secret: Secret },
+/// How a front end without a terminal logs the CLI in: email and master
+/// password, with a two-step code once the server asks for one. `method` is
+/// Bitwarden's number: 0 authenticator app, 1 email, 3 YubiKey.
+pub struct Login {
+    pub email: String,
+    pub password: Secret,
+    pub two_step: Option<(u8, String)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,23 +154,14 @@ impl Bitwarden {
         let mut command = Command::new(BIN);
         // Fails with a message instead of waiting for a prompt nobody sees.
         command.env("BW_NOINTERACTION", "true").stdin(Stdio::null());
-        match &login {
-            Login::Password { email, password, two_step } => {
-                if email.trim().is_empty() || email.contains(char::is_whitespace) {
-                    bail!("enter the email address of your Bitwarden account");
-                }
-                // The password by environment, not by argument: arguments show up in `ps`.
-                command.args(["login", email.trim(), "--passwordenv", PASSWORD_ENV]).env(PASSWORD_ENV, password.expose());
-                if let Some((method, code)) = two_step {
-                    command.args(["--method", &method.to_string(), "--code", code.trim()]);
-                }
-            }
-            Login::ApiKey { client_id, client_secret } => {
-                command
-                    .args(["login", "--apikey"])
-                    .env("BW_CLIENTID", client_id.trim())
-                    .env("BW_CLIENTSECRET", client_secret.expose());
-            }
+        let Login { email, password, two_step } = &login;
+        if email.trim().is_empty() || email.contains(char::is_whitespace) {
+            bail!("enter the email address of your Bitwarden account");
+        }
+        // The password by environment, not by argument: arguments show up in `ps`.
+        command.args(["login", email.trim(), "--passwordenv", PASSWORD_ENV]).env(PASSWORD_ENV, password.expose());
+        if let Some((method, code)) = two_step {
+            command.args(["--method", &method.to_string(), "--code", code.trim()]);
         }
         let output = command.output()?;
         if output.status.success() {

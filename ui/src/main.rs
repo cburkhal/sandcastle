@@ -391,24 +391,23 @@ async fn secrets_server() -> Result<String, String> {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum LoginForm {
-    Password { email: String, password: String, method: Option<u8>, code: Option<String> },
-    ApiKey { client_id: String, client_secret: String },
+struct LoginForm {
+    email: String,
+    password: String,
+    method: Option<u8>,
+    code: Option<String>,
 }
 
 /// Log the Bitwarden CLI in from the window. Returns "logged_in", or
-/// "code_required" when the server asks for a code first. The password and
-/// client secret go to `bw` once and are not kept.
+/// "code_required" when the server asks for a code first. The password goes
+/// to `bw` once and is not kept.
 #[tauri::command]
 async fn secrets_login(inner: Shared<'_>, server: String, form: LoginForm) -> Result<&'static str, String> {
-    let login = match form {
-        LoginForm::Password { email, password, method, code } => Login::Password {
-            email,
-            password: Secret::new(password),
-            two_step: code.filter(|code| !code.trim().is_empty()).map(|code| (method.unwrap_or(0), code)),
-        },
-        LoginForm::ApiKey { client_id, client_secret } => Login::ApiKey { client_id, client_secret: Secret::new(client_secret) },
+    let LoginForm { email, password, method, code } = form;
+    let login = Login {
+        email,
+        password: Secret::new(password),
+        two_step: code.filter(|code| !code.trim().is_empty()).map(|code| (method.unwrap_or(0), code)),
     };
     let outcome = tauri::async_runtime::spawn_blocking(move || Bitwarden::new().log_in(&server, login))
         .await
