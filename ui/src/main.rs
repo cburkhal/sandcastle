@@ -339,8 +339,11 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         for name in gone {
             if let Some(running) = boxes.remove(&name) {
                 let folder = running.repo.display().to_string();
+                // Its last output says why; the box is gone after `stop`.
+                let output = cx.runtime.logs(&name, 8).unwrap_or_default();
+                let output = if output.trim().is_empty() { String::new() } else { format!(" Last output of the box:\n{}", output.trim()) };
                 match running.stop(&cx, session) {
-                    Ok(()) => inner.notice(format!("The box for {folder} stopped by itself. Its relay and firewall rules were removed.")),
+                    Ok(()) => inner.notice(format!("The box for {folder} stopped by itself. Its relay and firewall rules were removed.{output}")),
                     Err(error) => inner.notice(format!("The box for {folder} stopped by itself, and cleaning up after it failed: {error:#}")),
                 }
             }
@@ -683,9 +686,11 @@ async fn open_chat(inner: Shared<'_>, name: String) -> Result<(), String> {
     open(&[&url]).map_err(|_| "could not open the browser".to_string())
 }
 
-/// Copy the command that logs a Claude Code box in (`login`) or opens
-/// Claude Code in it (`terminal`), and bring up Terminal to paste it. The
-/// login needs a terminal; the app cannot do it in its window.
+/// Open a new Terminal window that logs a Claude Code box in (`login`) or
+/// runs Claude Code in it (`terminal`). The login needs a terminal; the app
+/// cannot do it in its window. A `.command` file opens in a new window and
+/// runs there, without asking for permission to control Terminal. Returns
+/// the command, to show it.
 #[tauri::command]
 async fn box_terminal(inner: Shared<'_>, name: String, purpose: String) -> Result<String, String> {
     let repo = running_repo(&inner, &name).await?;
@@ -695,12 +700,14 @@ async fn box_terminal(inner: Shared<'_>, name: String, purpose: String) -> Resul
         _ => return Err("unknown purpose".into()),
     };
     let command = format!("{} {subcommand} --path {}", cli_command(), setup::shell_word(&repo.to_string_lossy()));
-    clipboard(&command)?;
-    open(&["-a", "Terminal"])?;
+    let file = state::box_dir(&inner.home, &name).join(format!("{subcommand}.command"));
+    std::fs::create_dir_all(file.parent().ok_or("no folder for the box")?).map_err(|error| error.to_string())?;
+    std::fs::write(&file, format!("#!/bin/bash\n{command}\n")).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).map_err(|error| error.to_string())?;
+    open(&["-a", "Terminal", &file.to_string_lossy()])?;
     Ok(command)
 }
 
-/// Bring the box's commits into the host repo. Returns its branches.
 #[tauri::command]
 async fn fetch(inner: Shared<'_>, name: String) -> Result<Vec<String>, String> {
     let repo = inner.boxes.lock().await.get(&name).ok_or("this box is not running")?.repo.clone();

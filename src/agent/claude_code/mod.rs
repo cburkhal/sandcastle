@@ -118,12 +118,17 @@ impl Agent for ClaudeCode {
     fn launch(&self, _password: &str, wait_for: (&str, u16)) -> Launch {
         let (host, port) = wait_for;
         // Remote Control needs a terminal; `script` (util-linux, in the base
-        // image) gives it one. It starts only once the owner has logged in.
+        // image) gives it one. `script` ends the session when its input
+        // ends, and a detached box has none, so `tail -f /dev/null` keeps an
+        // input open that never sends anything. It starts only once the
+        // owner has logged in; its exit status ends up in the box's output.
         let script = format!(
             "until (exec 3<>/dev/tcp/{host}/{port}) 2>/dev/null; do sleep 0.2; done; \
              export PATH={CONFIG_DIR}/bin:$PATH; cd {repo} || exit 1; \
              until test -e {READY}; do sleep 2; done; \
-             exec script -qfec 'claude remote-control' /dev/null",
+             echo 'sandcastle: starting Remote Control'; \
+             tail -f /dev/null | script -qfec 'claude remote-control' /dev/null; \
+             status=$?; echo \"sandcastle: Remote Control ended with exit status $status\"; exit $status",
             repo = self.repo_dir()
         );
         Launch {

@@ -205,6 +205,10 @@ impl RunningBox {
     /// Stop the relay and the box, then remove the box's firewall rules.
     pub fn stop(self, cx: &App, session: &Session) -> Result<()> {
         self.log.line("up: stopping");
+        // Removing the box drops its output; keep the end of it for later.
+        if let Ok(output) = cx.runtime.logs(&self.name, 200) {
+            let _ = fs::write(state::box_dir(cx.home, &self.name).join("box.log"), output);
+        }
         for task in &self.tasks {
             task.abort();
         }
@@ -452,6 +456,14 @@ async fn serve(
 
     // --- 5. The agent starts once the relay answers; then the UI gateway. ---
     let (Some(web), Some(ui_listener)) = (web, ui_listener) else {
+        // No web UI to wait for. A logged-in agent that fails at once should
+        // fail the start, with its output, not stop silently a moment later.
+        if !needs_login(cx, name).map_err(failed)? {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            if cx.runtime.inspect(name)?.state != BoxState::Running {
+                return Err(failed(anyhow!("{} stopped right after it started", agent.title())));
+            }
+        }
         return Ok((None, None));
     };
     wait_until_healthy(cx, name, box_ip, web.port, web.health_path).await.map_err(failed)?;

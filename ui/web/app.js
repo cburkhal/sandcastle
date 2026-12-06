@@ -706,7 +706,7 @@ for (const [id, purpose, what] of [["claude-login", "login", "log in"], ["claude
     const name = selected;
     quick("Could not open Terminal", async () => {
       const command = await invoke("box_terminal", { name, purpose });
-      terminalNote = { box: name, text: `Copied. Paste it in Terminal to ${what}: ${command}` };
+      terminalNote = { box: name, text: `A new Terminal window runs it, to ${what}: ${command}` };
       render();
     });
   });
@@ -738,10 +738,11 @@ function chooseNewBoxVendor(vendor) {
 function openNewBox(path) {
   newBox = { path, vendor: null };
   $("new-box-folder").textContent = path;
-  chooseNewBoxVendor(null);
+  // The vendor named "default" if there is one, else the first.
+  chooseNewBoxVendor(current.vendors.includes("default") ? "default" : current.vendors[0] || null);
   view = "new-box";
   render();
-  $("new-box-vendors").querySelector("button").focus();
+  $("new-box").querySelector("button[type=submit]").focus();
 }
 
 function closeNewBox() {
