@@ -140,6 +140,9 @@ pub trait SandboxRuntime: Send + Sync {
     /// attached. For programs that must start it themselves, such as Git's
     /// `ext` transport.
     fn exec_argv(&self, name: &str, command: &[&str]) -> Vec<String>;
+    /// Run a command in a running box on this process's terminal, for
+    /// interactive programs. Returns whether it exited successfully.
+    fn exec_terminal(&self, name: &str, command: &[String]) -> Result<bool>;
     /// Remove a box, stopping it first; a missing box is not an error.
     fn remove(&self, name: &str) -> Result<()>;
     fn inspect(&self, name: &str) -> Result<BoxStatus>;

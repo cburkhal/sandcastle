@@ -29,7 +29,7 @@ Owner: a single user on one Mac (Apple silicon, macOS 27). Self-hosted, personal
 - Docker or Docker Compose inside the box (explicitly dropped; documentation builds run elsewhere).
 - Other users, other roles, other Macs.
 - Headless/unattended GitHub automation (the coordinator pipeline from provision-machines).
-- Several agents (Claude Code, Codex, Gemini) in one image. OpenCode only.
+- Several agents in one image. Each box runs one agent: OpenCode (default) or Claude Code with the owner's subscription (2026-12-06, see 2.7). Codex, Gemini and others are not planned.
 
 ### Threat model
 
@@ -186,6 +186,19 @@ block return out quick on <bridge> all
 - `up --no-firewall` skips all of this with a warning. It exists for testing without root.
 - The prompt per `up` stays (owner decision, 2026-11-13). A root helper installed by `init` with a passwordless sudoers rule was offered and not chosen. Instead the owner enables Touch ID for `sudo` (`/etc/pam.d/sudo_local`, see `README.md`), so the prompt is a fingerprint. No code depends on it.
 
+### 2.7 Claude Code boxes (2026-12-06)
+
+A second kind of box: Claude Code with the owner's Claude subscription, driven from the Claude app through Remote Control. Design: https://claude.ai/artifact/B81LC8d32SiBE1AsPzwvBT. Spike items 10 and 11.
+
+- Chosen per box when it is created (`up --agent claude-code`, "Claude (subscription)" in the app's New box list) and stored as `agent` in the box record. A box keeps its agent; switching means delete and start again, because the home volume belongs to it. The global `[agent] kind` is gone (an old one is ignored).
+- No vendor, no LLM relay, no UI gateway, no port in the box listens. pf rules allow only the egress and control ports in and nothing out (`firewall::rules` with `agent_port: None`).
+- Image: same base and Node pin as OpenCode; Claude Code from npm at an exact version, installed with `npm ci` from `src/agent/claude_code/package-lock.json` (integrity hashes for every package; its install script downloads nothing). Built automatically by `up::plan` when missing.
+- Login: once per box, in Terminal (`sandcastle claude-login`): `claude auth login`, then one interactive start in the box's folder to confirm it, then a marker file. The entrypoint waits for the marker, then runs `claude remote-control` under `script` for a terminal. The login is a full one stored in the home volume: Remote Control refuses `setup-token` tokens (item 11), so one login per Mac is not possible. **Accepted by the owner:** a secret in the box, unlike every other secret in sandcastle.
+- Hosts: `api.anthropic.com` and `platform.claude.com` on top of the allowlist (`Agent::hosts`). `mcp-proxy.anthropic.com` (the owner's claude.ai connectors) stays blocked (owner decision). `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`.
+- Configuration in `/etc/claude-code` (read-only mount): `managed-settings.json` keeps Claude Code's permission prompts on (`disableBypassPermissionsMode`, owner decision: prompts answered in the Claude app) and `CLAUDE.md` holds sandcastle's instructions, which name the login as the one credential in the box.
+- `sandcastle claude` runs Claude Code on a terminal inside the box.
+- **Not verified yet:** Remote Control as the main process under `script`, managed settings read from `/etc/claude-code`, the login flow through `claude-login`, whether `downloads.claude.ai` is needed, a file created from the Claude app landing in `/workspace`.
+
 ---
 
 ## 3. Modules
@@ -197,7 +210,7 @@ Modularization rule set by the user (follow it strictly):
 | Module | Interface the core calls | v1 implementation | Open standard it leans on |
 | --- | --- | --- | --- |
 | Secrets | `resolve(reference) -> Secret` (read only) | Bitwarden via `bw` | Secret references as URIs in config, e.g. `bitwarden://<item-id>/password` (same idea as 1Password `op://`) |
-| Agent | `image()`, `config(llm_endpoint, models)`, `ui_port()`, `health()` | OpenCode | OpenAI-compatible endpoint; standard `HTTP_PROXY`/`HTTPS_PROXY`; image from a Containerfile (OCI) |
+| Agent | `image()`, `config(llm_endpoint, models)`, `web_ui()`, `login()`, `hosts()` | OpenCode, Claude Code | OpenAI-compatible endpoint; standard `HTTP_PROXY`/`HTTPS_PROXY`; image from a Containerfile (OCI) |
 | Sandbox runtime | `network_create`, `volume_create`, `run(BoxSpec)`, `exec`, `stop`, `remove`, `inspect` | Apple `container` CLI | OCI images; `BoxSpec` (image, mounts, env, network, limits) uses OCI runtime terms, not Apple-specific flags |
 
 Deliberately **not** modules:
@@ -273,12 +286,14 @@ In v1, `up` runs in the foreground: the relay lives as long as that terminal; Ct
 | --- | --- |
 | `sandcastle doctor` | Checks macOS, Apple silicon, `container` version, `bw` login, LiteLLM reachability, the pf anchor line in `/etc/pf.conf` |
 | `sandcastle init` | Writes `config.toml`, builds the image, records its digest, adds the pf anchor line to `/etc/pf.conf` (sudo) |
-| `sandcastle up [path] [--vendor name]` | Gets all secrets first, creates network + volumes on first run, starts box, starts relay, loads pf rules, seeds the box's clone, opens browser |
+| `sandcastle up [path] [--vendor name] [--agent claude-code]` | Gets all secrets first, creates network + volumes on first run, starts box, starts relay, loads pf rules, seeds the box's clone, opens browser |
 | `sandcastle down [path]` | Stops box and relay, removes the pf rules; keeps the home and workspace volumes |
 | `sandcastle ls` | Lists boxes: repo, port, status, image digest |
 | `sandcastle fetch [path]` | Fetches the box's commits into the host repo under `refs/remotes/sandcastle/*`; the user merges and pushes with plain Git |
 | `sandcastle push [branch] [--review\|--deny] [--path p]` | Lists the agent's push requests, or fetches a branch and pushes it from the Mac as `sandcastle/<branch>` |
 | `sandcastle push-mode [off\|ask\|always] [--path p]` | Shows or sets what `git push` in the box leads to (default `ask`) |
+| `sandcastle claude-login [--path p]` | Logs a running Claude Code box in to the owner's subscription, once per box |
+| `sandcastle claude [--path p]` | Claude Code on this terminal, inside the running box |
 | `sandcastle hosts [add\|remove <host>...] [--path p]` | Shows the global allowlist and the box's extra hosts, or changes the extra hosts (applies at the next start) |
 | `sandcastle reset [path]` | Deletes box, network, home volume and workspace volume (warns about unfetched commits); host repo untouched |
 | `sandcastle log [path]` | Relay log: allowed/blocked hosts, LLM request count |
@@ -398,6 +413,10 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | No "install command line tool" button (2026-12-05) | The cask links the CLI, and the app no longer needs it for setup |
 | Vendors: several named gateways in `[vendors.<name>]`, one per box, chosen when the box is created and stored in the box record; the old `[llm]` reads as `default` (2026-12-06) | Owner: work (LiteLLM) and private (Requesty) on one Mac. The choice lives on the host like the push mode, so a repo cannot redirect its requests |
 | All vendor keys are read at unlock; failures are listed, Continue or Retry (2026-12-06) | Keeps "no prompts after unlock" for the vendors that work; a broken one does not block the others |
+| Claude Code boxes with the owner's subscription through Remote Control, the login kept in the box (2026-12-06) | Owner request; accepted that a full login lives in the box. Remote Control refuses long-lived tokens, so one login per box |
+| "Claude (subscription)" is a choice next to the vendors; the agent is per box and the global `[agent] kind` goes (2026-12-06) | Owner decisions 1 and 2 on the design |
+| Claude Code keeps its permission prompts, answered in the Claude app (2026-12-06) | Owner decision, unlike OpenCode's full autonomy |
+| Claude Code updates only with a sandcastle release (2026-12-06) | Owner decision; pinned by a lockfile |
 | Per-box extra hosts on top of `[egress] allow`, in the box record (2026-12-06) | Owner chose this over an allowlist per vendor: where model requests go and what the agent may download are separate questions. Claude Code boxes will need Anthropic's hosts only for themselves |
 
 ---
@@ -489,6 +508,7 @@ A second front end in `ui/` (Tauri 2), on the same library as the CLI. UI draft:
 - **sudo -A (fixed in v0.4.0):** `-A` and `SUDO_ASKPASS` were appended after the program, so sudo passed `-A` to the helper as an argument and never used the askpass dialog. `firewall::sudo` now takes the askpass program and puts `-A` before the program.
 - **Box list:** each box has its own Start or Stop button in the list; the detail pane has none.
 - **Vendors (2026-12-06):** Settings edits the list of vendors (name, URL, key reference). `+` with several vendors opens a "New box" form to pick one; with one it starts at once. The detail pane shows the box's vendor (changeable while stopped, `set_box_vendor`) and its extra hosts (`set_box_hosts`, flagged when new, applied at the next start). After unlock, vendors whose key failed show in an amber block with Continue and Retry (`retry_vendors`, master password field). The CLI has `up --vendor` and `sandcastle hosts [add|remove <host>...]`.
+- **Claude Code boxes (2026-12-06):** the New box form always opens (a vendor, or "Claude (subscription)"). A running Claude Code box that is not logged in shows "log in" in the list and an amber "Log in to Claude" button; it and "Claude in Terminal" copy the CLI command (`box_terminal`) and open Terminal, because the login needs a terminal. "Open in Claude app" opens claude.ai/code. The vendor part is hidden for these boxes. The login check is an exec in the box, repeated only until it succeeds once per run (`Inner::logged_in`).
 - **Design (2026-11-13, canvas: https://claude.ai/artifact/VQ8cAeHXA6UFCcWrYDoU2i):** colour says what kind of thing a block is, position says how urgent it is. Neutral: structure and settings (the selected option is inverted). Blue: primary action, running, progress. Amber: needs the owner's decision. Red: destructive and errors. The detail pane runs top to bottom: notices and errors, the box header, "Waiting for you" (the agent's push requests, each with Review, Publish and Drop), the agent's work, settings (the push mode as a three-part switch), delete (red outline at rest, filled on confirm). Unlock lists its three steps. The version is next to the name in the sidebar. Tokens are in `ui/web/style.css`, for light and dark.
 - **Delete a box:** in the detail pane, with a confirmation in the window. Same effect as `sandcastle reset` (`lifecycle::delete`): the box, its network and both volumes go; a running box is stopped first. The host folder is never touched or deleted (owner question, 2026-11-13: the box's content goes, the folder stays).
 - **Search path:** an app started from Finder gets only the system folders in `PATH`. The app adds `/opt/homebrew/bin` and `/usr/local/bin` at start (`search_path` in `ui/src/main.rs`), or `container` and `bw` are not found (v0.2.0 failed this way). Test the app by starting it with `open`, not from a shell.

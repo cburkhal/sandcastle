@@ -116,6 +116,11 @@ function boxRow(box) {
   state.textContent = mine && busy.kind === "start" ? "Starting…"
     : mine && busy.kind === "stop" ? "Stopping…"
     : box.running ? "Running" : "Stopped";
+  if (box.agent !== "opencode") state.textContent += ` · ${box.agent_title}`;
+  if (box.needs_login) {
+    state.textContent += " · log in";
+    state.classList.add("attention");
+  }
   if (box.requests.length > 0) {
     state.textContent += ` · ${box.requests.length} waiting`;
     state.classList.add("attention");
@@ -207,6 +212,8 @@ function render() {
     const mine = working && busy.box === box.name;
     $("box-state").textContent = mine && busy.kind === "start" ? "Starting…"
       : mine && busy.kind === "stop" ? "Stopping…"
+      : box.needs_login ? "Running. Log in to Claude once for this box; the button opens Terminal with the command."
+      : box.running && box.remote_url ? `Running ${box.agent_title}. Talk to it in the Claude app (Remote Control).`
       : box.running ? "Running" : "Stopped. Start it in the list on the left to chat or fetch.";
     renderPublishing(box, working);
     renderBoxSettings(box, working);
@@ -219,7 +226,15 @@ function render() {
       + (box.running ? " It is running and will be stopped first." : "");
     $("delete-yes").disabled = working;
     $("delete-no").disabled = working;
-    $("chat").disabled = working || !box.running;
+    $("chat").disabled = working || !box.running || box.needs_login;
+    $("chat").textContent = box.remote_url ? "Open in Claude app" : "Open chat";
+    $("claude-login").hidden = !box.needs_login;
+    $("claude-login").disabled = working;
+    $("claude-terminal").hidden = !box.has_terminal;
+    $("claude-terminal").disabled = working || !box.running || box.needs_login;
+    if (terminalNote.box !== box.name) terminalNote = { box: null, text: "" };
+    $("terminal-note").hidden = terminalNote.text === "";
+    $("terminal-note").textContent = terminalNote.text;
     $("fetch").disabled = working || !box.running;
   }
 }
@@ -672,17 +687,34 @@ for (const button of document.querySelectorAll("#push-mode button")) {
   });
 }
 
-function startBox(path, name, vendor = null) {
+function startBox(path, name, vendor = null, agent = null) {
   return run({
-    busy: "Starting the box. The first start of a Git repository clones it; this can take a minute.",
+    busy: agent === "claude-code"
+      ? "Starting the box. The first Claude Code box builds its image first; this can take a few minutes."
+      : "Starting the box. The first start of a Git repository clones it; this can take a minute.",
     failed: `Could not start the box for ${folderName(path)}`,
     kind: "start",
     box: name,
-  }, () => invoke("start_box", { path, vendor }));
+  }, () => invoke("start_box", { path, vendor, agent }));
 }
 
-// A new box with several vendors: which one, before it starts.
+// What the Terminal buttons copied, shown under the header of that box.
+let terminalNote = { box: null, text: "" };
+
+for (const [id, purpose, what] of [["claude-login", "login", "log in"], ["claude-terminal", "terminal", "open Claude Code"]]) {
+  $(id).addEventListener("click", () => {
+    const name = selected;
+    quick("Could not open Terminal", async () => {
+      const command = await invoke("box_terminal", { name, purpose });
+      terminalNote = { box: name, text: `Copied. Paste it in Terminal to ${what}: ${command}` };
+      render();
+    });
+  });
+}
+
+// A new box: which vendor, or Claude Code with the subscription, before it starts.
 let newBox = null;
+const CLAUDE_CHOICE = "Claude (subscription)";
 
 function segmentButtons(group, values, pressed, onPick) {
   group.replaceChildren(...values.map((value) => {
@@ -697,7 +729,10 @@ function segmentButtons(group, values, pressed, onPick) {
 
 function chooseNewBoxVendor(vendor) {
   newBox.vendor = vendor;
-  segmentButtons($("new-box-vendors"), current.vendors, vendor, chooseNewBoxVendor);
+  segmentButtons($("new-box-vendors"), [...current.vendors, CLAUDE_CHOICE], vendor, chooseNewBoxVendor);
+  $("new-box-hint").textContent = vendor === CLAUDE_CHOICE
+    ? "Claude Code with your Claude subscription, driven from the Claude app through Remote Control. You log in once in Terminal after the box starts. The login stays in this box; it cannot use a vendor."
+    : "A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.";
 }
 
 function openNewBox(path) {
@@ -719,12 +754,13 @@ $("new-box-cancel").addEventListener("click", closeNewBox);
 $("new-box").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!newBox.vendor) {
-    showError("Choose a vendor", "Pick the vendor this box's model requests go to.");
+    showError("Choose what the box runs with", "Pick a vendor for OpenCode, or Claude with your subscription.");
     return;
   }
   const { path, vendor } = newBox;
   closeNewBox();
-  await startBox(path, null, vendor);
+  if (vendor === CLAUDE_CHOICE) await startBox(path, null, null, "claude-code");
+  else await startBox(path, null, vendor);
 });
 
 // The box's vendor and its own hosts, in the detail pane.
@@ -732,6 +768,7 @@ let hostsShown = null;
 let hostsDirty = false;
 
 function renderBoxSettings(box, working) {
+  $("box-vendor-part").hidden = !box.uses_vendor;
   const effective = box.vendor || (current.vendors.length === 1 ? current.vendors[0] : null);
   segmentButtons($("box-vendor"), current.vendors, effective, (vendor) => {
     if (vendor === effective) return;
@@ -843,8 +880,8 @@ $("add").addEventListener("click", async () => {
     showError("Could not open the folder picker", error);
   }
   if (!path) return;
-  if (current.vendors.length > 1) openNewBox(path);
-  else startBox(path, null);
+  // There is always a choice: a vendor, or Claude with the subscription.
+  openNewBox(path);
 });
 
 $("delete").addEventListener("click", () => { confirming = selected; render(); $("delete-no").focus(); });
@@ -860,7 +897,7 @@ $("delete-yes").addEventListener("click", async () => {
 });
 
 $("chat").addEventListener("click", () => run(
-  { busy: "Opening the chat in your browser.", failed: "Could not open the chat", kind: "chat" },
+  { busy: "Opening it in your browser.", failed: "Could not open the chat", kind: "chat" },
   () => invoke("open_chat", { name: selected }),
 ));
 

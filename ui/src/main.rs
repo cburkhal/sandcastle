@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sandcastle::agent::opencode::OpenCode;
+use sandcastle::agent::Agent;
 use sandcastle::core::lifecycle::{self, App};
 use sandcastle::core::session::{self, Session, Step};
 use sandcastle::core::up::{self, RunningBox};
@@ -31,7 +31,8 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 static RUNTIME: AppleContainer = AppleContainer;
-static AGENT: OpenCode = OpenCode;
+/// The agents a box can run, the default first.
+static AGENTS: std::sync::LazyLock<[&'static dyn Agent; 2]> = std::sync::LazyLock::new(sandcastle::agent::all);
 
 /// What the password dialog says when unlocking.
 const ASKPASS_UNLOCK: &str = "sandcastle needs your macOS login password (sudo) to load firewall rules. \
@@ -81,6 +82,8 @@ struct Inner {
     /// a second, too slow for every refresh of the window.
     requirements: std::sync::Mutex<Option<(Instant, Vec<Requirement>)>>,
     image_job: std::sync::Mutex<ImageJob>,
+    /// Running boxes whose agent was seen logged in; not checked again.
+    logged_in: std::sync::Mutex<HashSet<String>>,
 }
 
 /// How long a setup check is reused. The window refreshes every 5 seconds.
@@ -88,7 +91,22 @@ const REQUIREMENTS_TTL: Duration = Duration::from_secs(10);
 
 impl Inner {
     fn cx(&self) -> App<'_> {
-        App { home: &self.home, runtime: &RUNTIME, agent: &AGENT }
+        App { home: &self.home, runtime: &RUNTIME, agents: &*AGENTS }
+    }
+
+    /// Whether the agent in the running box `name` is logged in. A box seen
+    /// logged in is not checked again until it starts anew.
+    fn seen_logged_in(&self, cx: &App, name: &str) -> bool {
+        if self.logged_in.lock().map(|seen| seen.contains(name)).unwrap_or(false) {
+            return true;
+        }
+        let logged_in = matches!(up::needs_login(cx, name), Ok(false));
+        if logged_in {
+            if let Ok(mut seen) = self.logged_in.lock() {
+                seen.insert(name.to_string());
+            }
+        }
+        logged_in
     }
 
     fn set_progress(&self, step: u8, text: &str) {
@@ -180,7 +198,7 @@ impl Inner {
                 if sandcastle::core::setup::image_state(&cx) == sandcastle::core::setup::ImageState::Built {
                     return Ok(());
                 }
-                lifecycle::build_image(&cx).map(|_| ())
+                lifecycle::build_image(&cx, cx.default_agent()).map(|_| ())
             });
             if let Ok(mut job) = inner.image_job.lock() {
                 *job = match result {
@@ -254,6 +272,17 @@ struct BoxView {
     vendor: Option<String>,
     /// Hosts on top of the config's allowlist, for this box only.
     extra_hosts: Vec<String>,
+    /// The agent's kind and its name for people.
+    agent: String,
+    agent_title: String,
+    /// Whether the box has its own vendor; Claude Code boxes do not.
+    uses_vendor: bool,
+    /// Where the owner talks to an agent without a chat page on this Mac.
+    remote_url: Option<String>,
+    /// Running, and its agent waits for its own login.
+    needs_login: bool,
+    /// The agent has a terminal UI (`sandcastle claude`).
+    has_terminal: bool,
 }
 
 #[derive(Serialize)]
@@ -333,8 +362,17 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
     }
     let views = records
         .into_iter()
-        .map(|record| BoxView {
-            running: boxes.contains_key(&record.name),
+        .map(|record| {
+            let agent = cx.agent(record.agent.as_deref()).unwrap_or(cx.default_agent());
+            let running = boxes.contains_key(&record.name);
+            BoxView {
+            needs_login: running && agent.login().is_some() && !inner.seen_logged_in(&cx, &record.name),
+            agent: agent.kind().to_string(),
+            agent_title: agent.title().to_string(),
+            uses_vendor: agent.uses_vendor(),
+            remote_url: agent.remote_url().map(str::to_string),
+            has_terminal: agent.terminal().is_some(),
+            running,
             push_mode: record.push.name(),
             // A broken request file must not hide the box.
             requests: push::pending(&inner.home, &record.name).unwrap_or_default(),
@@ -342,6 +380,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             extra_hosts: record.extra_hosts,
             name: record.name,
             repo: record.repo.display().to_string(),
+            }
         })
         .collect();
     let notices = inner.notices.lock().map(|mut notices| std::mem::take(&mut *notices)).unwrap_or_default();
@@ -475,6 +514,10 @@ fn copy_command(inner: Shared<'_>, command: String) -> Result<(), String> {
     if !inner.offers(&Fix::Command(command.clone())) {
         return Err("this command is not part of the setup list".into());
     }
+    clipboard(&command)
+}
+
+fn clipboard(command: &str) -> Result<(), String> {
     let mut child = std::process::Command::new("pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -581,14 +624,24 @@ async fn current_session(inner: &Inner) -> Result<Arc<Session>, String> {
     inner.session.lock().await.clone().ok_or_else(|| "sandcastle is locked; unlock it first".to_string())
 }
 
-/// Start the box for the repo that contains `path`. `vendor` is chosen for
-/// a new box and remembered; later starts leave it out.
+/// Start the box for the repo that contains `path`. `agent` and `vendor`
+/// are chosen for a new box and remembered; later starts leave them out.
 #[tauri::command]
-async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>) -> Result<(), String> {
+async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>, agent: Option<String>) -> Result<(), String> {
     let session = current_session(&inner).await?;
+    // Blocking: the first box of an agent builds its image, which takes minutes.
+    let worker = Arc::clone(&inner);
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        up::plan(&worker.cx(), Path::new(&path), vendor.as_deref(), agent.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(text)?;
     let cx = inner.cx();
-    let plan = up::plan(&cx, Path::new(&path), vendor.as_deref()).map_err(text)?;
     let running = up::start(&cx, &session, plan).await.map_err(text)?;
+    if let Ok(mut seen) = inner.logged_in.lock() {
+        seen.remove(&running.name);
+    }
     // A new run of the box starts with a clean slate of refused pushes.
     if let Ok(mut told) = inner.told_refused.lock() {
         told.retain(|(name, _)| name != &running.name);
@@ -620,13 +673,31 @@ async fn delete_box(inner: Shared<'_>, name: String) -> Result<(), String> {
     lifecycle::delete(&cx, &record).map_err(text)
 }
 
-/// Open the chat in the default browser, through a fresh one-time link.
+/// Open the chat in the default browser, through a fresh one-time link, or
+/// the agent's own service (Claude Code: the Claude app's web page).
 #[tauri::command]
 async fn open_chat(inner: Shared<'_>, name: String) -> Result<(), String> {
     let boxes = inner.boxes.lock().await;
     let running = boxes.get(&name).ok_or("this box is not running")?;
-    let url = running.login_url(&inner.cx()).map_err(text)?;
+    let url = running.open_url(&inner.cx()).map_err(text)?;
     open(&[&url]).map_err(|_| "could not open the browser".to_string())
+}
+
+/// Copy the command that logs a Claude Code box in (`login`) or opens
+/// Claude Code in it (`terminal`), and bring up Terminal to paste it. The
+/// login needs a terminal; the app cannot do it in its window.
+#[tauri::command]
+async fn box_terminal(inner: Shared<'_>, name: String, purpose: String) -> Result<String, String> {
+    let repo = running_repo(&inner, &name).await?;
+    let subcommand = match purpose.as_str() {
+        "login" => "claude-login",
+        "terminal" => "claude",
+        _ => return Err("unknown purpose".into()),
+    };
+    let command = format!("{} {subcommand} --path {}", cli_command(), setup::shell_word(&repo.to_string_lossy()));
+    clipboard(&command)?;
+    open(&["-a", "Terminal"])?;
+    Ok(command)
 }
 
 /// Bring the box's commits into the host repo. Returns its branches.
@@ -668,6 +739,11 @@ async fn approve_push(inner: Shared<'_>, name: String, branch: String) -> Result
 async fn set_box_vendor(inner: Shared<'_>, name: String, vendor: String) -> Result<(), String> {
     if inner.boxes.lock().await.contains_key(&name) {
         return Err("stop the box first; the vendor applies when it starts".into());
+    }
+    let cx = inner.cx();
+    let agent = cx.box_agent(&name).map_err(text)?;
+    if !agent.uses_vendor() {
+        return Err(format!("{} boxes use no vendor", agent.title()));
     }
     let vendors: Vec<String> = config::load(&inner.home).map_err(text)?.vendors().into_keys().collect();
     let vendor = up::choose_vendor(&vendors, Some(&vendor), None).map_err(text)?;
@@ -762,13 +838,14 @@ fn main() {
         told_refused: Default::default(),
         requirements: Default::default(),
         image_job: std::sync::Mutex::new(ImageJob::NotStarted),
+        logged_in: std::sync::Mutex::new(HashSet::new()),
     });
 
     let on_exit = Arc::clone(&inner);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {

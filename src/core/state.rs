@@ -33,6 +33,10 @@ pub struct BoxRecord {
     /// Here, on the host, for the same reason as `push`.
     #[serde(default)]
     pub extra_hosts: Vec<String>,
+    /// The agent the box runs, by kind. `None`: the default (OpenCode). Fixed
+    /// when the box is created; its home volume belongs to that agent.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// What `git push` in the box leads to. The box never pushes itself: the Mac
@@ -234,6 +238,7 @@ mod tests {
             push: PushMode::Ask,
             vendor: Some("work".into()),
             extra_hosts: vec!["pypi.org".into()],
+            agent: None,
         };
         save(&home, &record("sc-b")).unwrap();
         save(&home, &record("sc-a")).unwrap();

@@ -12,11 +12,34 @@ use crate::agent::Agent;
 use crate::firewall;
 use crate::runtime::{BoxSpec, BoxState, Mount, SandboxRuntime};
 
-/// What every command needs: where the user's files are and the two modules.
+/// What every command needs: where the user's files are, the runtime, and
+/// the agents a box can run (the default first).
 pub struct App<'a> {
     pub home: &'a Path,
     pub runtime: &'a dyn SandboxRuntime,
-    pub agent: &'a dyn Agent,
+    pub agents: &'a [&'a dyn Agent],
+}
+
+impl App<'_> {
+    /// The agent of boxes that name none.
+    pub fn default_agent(&self) -> &dyn Agent {
+        self.agents[0]
+    }
+
+    /// The agent of that kind; `None` means the default.
+    pub fn agent(&self, kind: Option<&str>) -> Result<&dyn Agent> {
+        let Some(kind) = kind else { return Ok(self.default_agent()) };
+        self.agents.iter().copied().find(|agent| agent.kind() == kind).ok_or_else(|| {
+            let known: Vec<&str> = self.agents.iter().map(|agent| agent.kind()).collect();
+            anyhow!("unknown agent \"{kind}\" (known: {})", known.join(", "))
+        })
+    }
+
+    /// The agent the box with this name runs.
+    pub fn box_agent(&self, name: &str) -> Result<&dyn Agent> {
+        let record = state::load(self.home, name)?;
+        self.agent(record.as_ref().and_then(|record| record.agent.as_deref()))
+    }
 }
 
 /// `sandcastle init`: write the default config, prepare pf and build the image.
@@ -28,18 +51,23 @@ pub fn init(cx: &App, with_firewall: bool) -> Result<()> {
     if with_firewall {
         firewall::install_anchor()?;
     }
-    build_image(cx)?;
+    build_image(cx, cx.default_agent())?;
     Ok(())
 }
 
 /// Build the box image and return its digest. Starts the runtime if needed.
-pub fn build_image(cx: &App) -> Result<String> {
+pub fn build_image(cx: &App, agent: &dyn Agent) -> Result<String> {
     cx.runtime.ensure_started()?;
-    let image = cx.agent.image();
-    let build_dir = state::dir(cx.home).join("build");
+    let image = agent.image();
+    let build_dir = state::dir(cx.home).join("build").join(agent.kind());
+    // Start empty, so no file from another build ends up in this one.
+    let _ = fs::remove_dir_all(&build_dir);
     fs::create_dir_all(&build_dir)?;
     let containerfile = build_dir.join("Containerfile");
     fs::write(&containerfile, image.containerfile)?;
+    for (name, content) in &image.files {
+        fs::write(build_dir.join(name), content)?;
+    }
 
     println!("Building image {} ...", image.tag);
     cx.runtime.image_build(&image.tag, &containerfile, &build_dir)?;
@@ -78,7 +106,7 @@ pub fn doctor(cx: &App) -> Result<()> {
         );
     }
 
-    let image = cx.agent.image();
+    let image = cx.default_agent().image();
     match cx.runtime.image_digest(&image.tag) {
         Ok(digest) => check(
             digest.is_some(),
@@ -104,10 +132,10 @@ pub fn doctor(cx: &App) -> Result<()> {
 }
 
 /// Create the box's home and workspace volumes if they are missing.
-pub fn prepare_volumes(cx: &App, record: &BoxRecord, image: &str) -> Result<()> {
-    for (volume, target) in [(record.home_volume(), cx.agent.home()), (record.workspace_volume(), cx.agent.workspace())] {
+pub fn prepare_volumes(cx: &App, agent: &dyn Agent, record: &BoxRecord, image: &str) -> Result<()> {
+    for (volume, target) in [(record.home_volume(), agent.home()), (record.workspace_volume(), agent.workspace())] {
         if cx.runtime.volume_create(&volume)? {
-            hand_volume_to_agent(cx, image, &volume).with_context(|| format!("preparing the volume for {target}"))?;
+            hand_volume_to_agent(cx, agent.uid(), image, &volume).with_context(|| format!("preparing the volume for {target}"))?;
         }
     }
     Ok(())
@@ -117,8 +145,7 @@ pub fn prepare_volumes(cx: &App, record: &BoxRecord, image: &str) -> Result<()> 
 /// (spike item 5). A one-off root box with no network and only CAP_CHOWN
 /// fixes the owner. It must run before the real box: a volume attaches to
 /// one running box only (spike item 8).
-fn hand_volume_to_agent(cx: &App, image: &str, volume: &str) -> Result<()> {
-    let uid = cx.agent.uid();
+fn hand_volume_to_agent(cx: &App, uid: u32, image: &str, volume: &str) -> Result<()> {
     let mut spec = BoxSpec::new(format!("{volume}-init"), image);
     spec.user = Some("0".into());
     spec.cap_drop = vec!["ALL".into()];
@@ -155,7 +182,7 @@ pub fn list(cx: &App) -> Result<()> {
         println!("No boxes. Start one with `sandcastle up` inside a Git repository.");
         return Ok(());
     }
-    println!("{:<40} {:<9} {:<16} REPO", "BOX", "STATUS", "ADDRESS");
+    println!("{:<40} {:<9} {:<12} {:<16} REPO", "BOX", "STATUS", "AGENT", "ADDRESS");
     for record in records {
         let status = cx.runtime.inspect(&record.name)?;
         let state = match status.state {
@@ -163,9 +190,10 @@ pub fn list(cx: &App) -> Result<()> {
             BoxState::Stopped | BoxState::Missing => "stopped",
         };
         println!(
-            "{:<40} {:<9} {:<16} {}",
+            "{:<40} {:<9} {:<12} {:<16} {}",
             record.name,
             state,
+            record.agent.as_deref().unwrap_or(cx.default_agent().kind()),
             status.ipv4.unwrap_or_else(|| "-".into()),
             record.repo.display()
         );

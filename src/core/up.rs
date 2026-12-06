@@ -28,6 +28,7 @@ use super::lifecycle::{self, App};
 use super::push::{self, Answer};
 use super::session::Session;
 use super::state::{self, BoxRecord};
+use crate::agent::Agent;
 use crate::firewall::{self, Prompt};
 use crate::relay::control::Control;
 use crate::relay::egress::Egress;
@@ -50,13 +51,18 @@ pub struct Options {
     pub firewall: bool,
     /// The vendor to use and remember; see [`plan`].
     pub vendor: Option<String>,
+    /// The agent of a new box; see [`plan`].
+    pub agent: Option<String>,
 }
 
 /// What is known about a box before anything is created or asked.
 pub struct Plan {
     repo: PathBuf,
-    /// The vendor the box uses, checked against the config.
-    vendor: String,
+    /// The agent the box runs, by kind.
+    agent: String,
+    /// The vendor the box uses, checked against the config; `None` for an
+    /// agent that brings its own model access.
+    vendor: Option<String>,
     /// The host repo's `.git` directory; `None` for a folder that is not a repo.
     source: Option<PathBuf>,
     name: String,
@@ -64,28 +70,51 @@ pub struct Plan {
     image_digest: String,
 }
 
-/// Check everything that needs neither a password nor a box. `vendor`
-/// picks the box's vendor and is remembered; without it the box keeps the
-/// one it had, or gets the only one there is.
-pub fn plan(cx: &App, path: &Path, vendor: Option<&str>) -> Result<Plan> {
+/// Check everything that needs neither a password nor a box, and build the
+/// agent's image if it is missing. `agent` picks the agent of a new box; a
+/// box keeps the one it was created with. `vendor` picks the box's vendor
+/// and is remembered; without it the box keeps the one it had, or gets the
+/// only one there is.
+pub fn plan(cx: &App, path: &Path, vendor: Option<&str>, agent: Option<&str>) -> Result<Plan> {
     let repo = state::box_root(path)?;
     let source = if state::is_repo(&repo) { Some(git::source_dir(&repo)?) } else { None };
     let name = state::box_name(&repo);
     let record = state::load(cx.home, &name)?;
-    let vendor = choose_vendor(
-        &config::load(cx.home)?.vendors().into_keys().collect::<Vec<_>>(),
-        vendor,
-        record.as_ref().and_then(|record| record.vendor.as_deref()),
-    )?;
-    let image = cx.agent.image();
-    let image_digest = cx
-        .runtime
-        .image_digest(&image.tag)?
-        .ok_or_else(|| anyhow!("image {} not found; run `sandcastle init` first", image.tag))?;
+    let kind = choose_agent(agent, record.as_ref().and_then(|record| record.agent.as_deref()), cx.default_agent().kind())?;
+    let agent = cx.agent(Some(&kind))?;
+    let vendor = if agent.uses_vendor() {
+        Some(choose_vendor(
+            &config::load(cx.home)?.vendors().into_keys().collect::<Vec<_>>(),
+            vendor,
+            record.as_ref().and_then(|record| record.vendor.as_deref()),
+        )?)
+    } else if let Some(vendor) = vendor {
+        bail!("{} boxes use no vendor (asked for {vendor})", agent.title());
+    } else {
+        None
+    };
     if cx.runtime.inspect(&name)?.state == BoxState::Running {
         bail!("box {name} is already running; stop it with `sandcastle down`");
     }
-    Ok(Plan { repo, vendor, source, name, image_tag: image.tag, image_digest })
+    let image = agent.image();
+    // Building needs no root and no secret, only time: done here instead of
+    // sending the owner to `init`.
+    let image_digest = match cx.runtime.image_digest(&image.tag)? {
+        Some(digest) => digest,
+        None => lifecycle::build_image(cx, agent)?,
+    };
+    Ok(Plan { repo, agent: kind, vendor, source, name, image_tag: image.tag, image_digest })
+}
+
+/// The agent for a box: its own if it has one (it cannot change, its home
+/// volume belongs to it), else the one asked for, else the default.
+pub fn choose_agent(asked: Option<&str>, kept: Option<&str>, default: &str) -> Result<String> {
+    match (asked, kept) {
+        (Some(asked), Some(kept)) if asked != kept => {
+            bail!("this box runs {kept}; to use {asked} instead, delete the box (`sandcastle reset`) and start it again")
+        }
+        _ => Ok(kept.or(asked).unwrap_or(default).to_string()),
+    }
 }
 
 /// The vendor for a box: the one asked for, else the box's own, else the
@@ -123,30 +152,54 @@ pub fn allowed_hosts(global: &[String], extra: &[String]) -> Vec<String> {
 pub struct RunningBox {
     pub name: String,
     pub repo: PathBuf,
-    pub vendor: String,
+    /// The agent the box runs, by kind.
+    pub agent: String,
+    /// `None` for an agent that brings its own model access.
+    pub vendor: Option<String>,
     pub allowed_hosts: Vec<String>,
-    pub ui_port: u16,
-    ui: Arc<UiGateway>,
-    llm: Arc<LlmRelay>,
+    /// The chat on `127.0.0.1`, for an agent with a web UI.
+    pub ui_port: Option<u16>,
+    ui: Option<Arc<UiGateway>>,
+    llm: Option<Arc<LlmRelay>>,
     log: Log,
     tasks: Vec<JoinHandle<()>>,
     /// The agent's API in the box, and the password only sandcastle knows.
-    agent_address: SocketAddr,
+    agent_address: Option<SocketAddr>,
     password: String,
 }
 
 impl RunningBox {
     /// A one-time link that logs the browser in and lands in a chat. Each
-    /// call replaces the last unused link.
+    /// call replaces the last unused link. Only for an agent with a web UI.
     pub fn login_url(&self, cx: &App) -> Result<String> {
-        let authorization = format!("Basic {}", http::base64(format!("{}:{}", cx.agent.api_user(), self.password).as_bytes()));
-        let api = |method: &str, path: &str, body: &str| agent_api(self.agent_address, &authorization, method, path, body);
-        let landing = cx.agent.landing_path(&format!("http://127.0.0.1:{}", self.ui_port), &api);
-        self.ui.new_login_url(&landing)
+        let agent = cx.agent(Some(&self.agent))?;
+        let (Some(ui), Some(web), Some(address), Some(port)) = (&self.ui, agent.web_ui(), self.agent_address, self.ui_port)
+        else {
+            bail!("{} has no chat page on this Mac", agent.title());
+        };
+        let authorization = format!("Basic {}", http::base64(format!("{}:{}", web.api_user, self.password).as_bytes()));
+        let api = |method: &str, path: &str, body: &str| agent_api(address, &authorization, method, path, body);
+        let landing = agent.landing_path(&format!("http://127.0.0.1:{port}"), &api);
+        ui.new_login_url(&landing)
+    }
+
+    /// Where the owner talks to the agent: the one-time chat link, or the
+    /// agent's own service for an agent without a web UI.
+    pub fn open_url(&self, cx: &App) -> Result<String> {
+        let agent = cx.agent(Some(&self.agent))?;
+        match agent.remote_url() {
+            Some(url) if self.ui.is_none() => Ok(url.to_string()),
+            _ => self.login_url(cx),
+        }
+    }
+
+    /// Whether the agent still waits for its own login in the box.
+    pub fn needs_login(&self, cx: &App) -> Result<bool> {
+        needs_login(cx, &self.name)
     }
 
     pub fn llm_requests(&self) -> u64 {
-        self.llm.request_count()
+        self.llm.as_ref().map(|llm| llm.request_count()).unwrap_or(0)
     }
 
     /// Stop the relay and the box, then remove the box's firewall rules.
@@ -162,47 +215,105 @@ impl RunningBox {
     }
 }
 
+/// Whether the running box `name` waits for its agent's own login.
+pub fn needs_login(cx: &App, name: &str) -> Result<bool> {
+    match cx.box_agent(name)?.login() {
+        Some(login) => Ok(!cx.runtime.exec(name, &login.check, None)?.success),
+        None => Ok(false),
+    }
+}
+
+/// Run the agent's login on this terminal, attached to the running box.
+pub fn log_in(cx: &App, path: &Path) -> Result<()> {
+    let name = state::box_name(&state::box_root(path)?);
+    let agent = cx.box_agent(&name)?;
+    let login = agent.login().ok_or_else(|| anyhow!("{} needs no login of its own", agent.title()))?;
+    if cx.runtime.inspect(&name)?.state != BoxState::Running {
+        bail!("box {name} is not running; start it first");
+    }
+    if !cx.runtime.exec_terminal(&name, &login.command)? || needs_login(cx, &name)? {
+        bail!("the login did not finish; run this command again");
+    }
+    println!("Logged in. The box starts {} for the Claude app now.", agent.title());
+    Ok(())
+}
+
+/// The agent's terminal UI, on this terminal, attached to the running box.
+pub fn terminal(cx: &App, path: &Path) -> Result<()> {
+    let name = state::box_name(&state::box_root(path)?);
+    let agent = cx.box_agent(&name)?;
+    let command = agent.terminal().ok_or_else(|| anyhow!("{} has no terminal UI", agent.title()))?;
+    if cx.runtime.inspect(&name)?.state != BoxState::Running {
+        bail!("box {name} is not running; start it first");
+    }
+    if needs_login(cx, &name)? {
+        bail!("the box is not logged in yet; run `sandcastle claude-login` first");
+    }
+    cx.runtime.exec_terminal(&name, &command)?;
+    Ok(())
+}
+
 /// Start the box for `plan` in `session`. Prompts for nothing.
 pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<RunningBox> {
-    let Plan { repo, vendor, source, name, image_tag, image_digest } = plan;
+    let Plan { repo, agent: kind, vendor, source, name, image_tag, image_digest } = plan;
+    let agent = cx.agent(Some(&kind))?;
     let box_dir = state::box_dir(cx.home, &name);
+    // Start from an empty config folder: files of an earlier agent must not stay.
+    let _ = fs::remove_dir_all(box_dir.join("config"));
     fs::create_dir_all(box_dir.join("config"))?;
     let log = Log::to_file(&box_dir.join("relay.log"), true)?;
-    log.line(&format!("up: starting box {name}"));
+    log.line(&format!("up: starting box {name} ({})", agent.title()));
 
-    let gateway_of_vendor = session.gateway(&vendor)?;
-    let llm = Arc::new(LlmRelay::new(&gateway_of_vendor.base_url, &gateway_of_vendor.key, log.clone())?);
-    let models = llm.models().await.map_err(|error| error.context(format!("vendor {vendor}")))?;
-    println!("LLM gateway of vendor {vendor} reachable, {} models.", models.len());
+    let (llm, models) = match &vendor {
+        Some(vendor) => {
+            let gateway_of_vendor = session.gateway(vendor)?;
+            let llm = Arc::new(LlmRelay::new(&gateway_of_vendor.base_url, &gateway_of_vendor.key, log.clone())?);
+            let models = llm.models().await.map_err(|error| error.context(format!("vendor {vendor}")))?;
+            println!("LLM gateway of vendor {vendor} reachable, {} models.", models.len());
+            (Some(llm), models)
+        }
+        None => (None, Vec::new()),
+    };
 
-    // The chat's port: the one from the last start if it is still free, so
-    // the browser sees the same site again. Fixed before the box starts.
     let last = state::load(cx.home, &name)?;
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
     let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
-    let ui_listener = match last_port {
-        Some(port) => TcpListener::bind(("127.0.0.1", port)).await.ok(),
+    // The chat's port: the one from the last start if it is still free, so
+    // the browser sees the same site again. Fixed before the box starts.
+    let ui_listener = match agent.web_ui() {
+        Some(_) => {
+            let listener = match last_port {
+                Some(port) => TcpListener::bind(("127.0.0.1", port)).await.ok(),
+                None => None,
+            };
+            Some(match listener {
+                Some(listener) => listener,
+                None => TcpListener::bind("127.0.0.1:0").await.context("could not listen on 127.0.0.1")?,
+            })
+        }
         None => None,
     };
-    let ui_listener = match ui_listener {
-        Some(listener) => listener,
-        None => TcpListener::bind("127.0.0.1:0").await.context("could not listen on 127.0.0.1")?,
+    let ui_port = match &ui_listener {
+        Some(listener) => Some(listener.local_addr()?.port()),
+        None => last_port,
     };
-    let ui_port = ui_listener.local_addr()?.port();
 
     // --- 2. Network and volumes. ---
     let record = BoxRecord {
         name: name.clone(),
         repo,
         image_digest,
-        ui_port: Some(ui_port),
+        ui_port,
         push: push_mode,
-        vendor: Some(vendor),
+        vendor,
         extra_hosts,
+        agent: Some(kind.clone()),
     };
-    let allow = allowed_hosts(&session.config.egress.allow, &record.extra_hosts);
+    let mut global = session.config.egress.allow.clone();
+    global.extend(agent.hosts().iter().map(|host| host.to_string()));
+    let allow = allowed_hosts(&global, &record.extra_hosts);
     state::save(cx.home, &record)?;
     // A stopped leftover from a crashed run would block the name.
     cx.runtime.remove(&name)?;
@@ -212,12 +323,13 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         .network_inspect(&record.network())?
         .ok_or_else(|| anyhow!("network {} vanished right after it was created", record.network()))?;
     let gateway: IpAddr = network.gateway.parse().context("the runtime reported an invalid gateway address")?;
-    lifecycle::prepare_volumes(cx, &record, &image_tag)?;
+    lifecycle::prepare_volumes(cx, agent, &record, &image_tag)?;
 
     // The read-only config mount: the agent's configuration with the
     // instructions every chat starts with, and the Git helper for `git push`.
-    let instructions = push::instructions(source.is_some(), &allow);
-    for file in cx.agent.config(&format!("http://{gateway}:{LLM_PORT}/v1"), &models, &instructions) {
+    let instructions = push::instructions(source.is_some(), &allow, agent.login().is_some());
+    let llm_url = llm.as_ref().map(|_| format!("http://{gateway}:{LLM_PORT}/v1"));
+    for file in agent.config(llm_url.as_deref(), &models, &instructions) {
         fs::write(box_dir.join("config").join(file.name), file.content)?;
     }
     let helper = box_dir.join("config/bin").join(push::HELPER_NAME);
@@ -227,21 +339,40 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 
     // --- 3. The box. From here on, failures must remove it again. ---
     let password = relay::random_token(32)?;
-    let spec =
-        box_spec(cx, &session.config, &record, &image_tag, &box_dir.join("config"), source.as_deref(), gateway, &password);
+    let spec = box_spec(
+        agent,
+        &session.config,
+        &record,
+        &image_tag,
+        &box_dir.join("config"),
+        source.as_deref(),
+        gateway,
+        llm.is_some(),
+        &password,
+    );
     cx.runtime.run(&spec)?;
 
     let mut tasks = Vec::new();
     let served = serve(
-        cx, session, &record, &allow, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, ui_port, &password,
+        cx, session, agent, &record, &allow, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
         source.is_some(), &mut tasks,
     )
     .await;
     match served {
-        Ok((ui, agent_address)) => {
-            let vendor = record.vendor.unwrap_or_default();
-            Ok(RunningBox { name, repo: record.repo, vendor, allowed_hosts: allow, ui_port, ui, llm, log, tasks, agent_address, password })
-        }
+        Ok((ui, agent_address)) => Ok(RunningBox {
+            name,
+            repo: record.repo,
+            agent: kind,
+            vendor: record.vendor,
+            allowed_hosts: allow,
+            ui_port,
+            ui,
+            llm,
+            log,
+            tasks,
+            agent_address,
+            password,
+        }),
         Err(error) => {
             for task in &tasks {
                 task.abort();
@@ -258,18 +389,18 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 async fn serve(
     cx: &App<'_>,
     session: &Session,
+    agent: &dyn Agent,
     record: &BoxRecord,
     allow: &[String],
     gateway: IpAddr,
     subnet: &str,
-    llm: Arc<LlmRelay>,
+    llm: Option<Arc<LlmRelay>>,
     log: Log,
-    ui_listener: TcpListener,
-    ui_port: u16,
+    ui_listener: Option<TcpListener>,
     password: &str,
     has_source: bool,
     tasks: &mut Vec<JoinHandle<()>>,
-) -> Result<(Arc<UiGateway>, SocketAddr)> {
+) -> Result<(Option<Arc<UiGateway>>, Option<SocketAddr>)> {
     let name = &record.name;
     let failed = |error: anyhow::Error| {
         let logs = cx.runtime.logs(name, 20).unwrap_or_default();
@@ -280,26 +411,29 @@ async fn serve(
     // The agent waits for the relay, so it starts only after the rules are in place.
     let box_ip = box_address(cx, name).await.map_err(failed)?;
     let wait = Duration::from_secs(20);
-    let agent_port = cx.agent.ui_port();
+    let web = agent.web_ui();
     if session.has_firewall() {
         let interface = host_interface(gateway, wait).await?;
-        let rules = firewall::rules(&interface, subnet, gateway, &[LLM_PORT, EGRESS_PORT, CONTROL_PORT], agent_port);
+        let ports: &[u16] = if llm.is_some() { &[LLM_PORT, EGRESS_PORT, CONTROL_PORT] } else { &[EGRESS_PORT, CONTROL_PORT] };
+        let rules = firewall::rules(&interface, subnet, gateway, ports, web.as_ref().map(|web| web.port));
         session.firewall_load(name, &interface, &rules)?;
         log.line(&format!("up: firewall rules loaded on {interface}"));
     }
     // The box's clone must exist before the agent starts in it.
     git::seed(cx, name, has_source).map_err(failed)?;
 
-    let llm_listener = relay::bind_on_gateway(SocketAddr::new(gateway, LLM_PORT), wait).await?;
-    let egress_listener = relay::bind_on_gateway(SocketAddr::new(gateway, EGRESS_PORT), wait).await?;
+    if let Some(llm) = llm {
+        let llm_listener = relay::bind_on_gateway(SocketAddr::new(gateway, LLM_PORT), wait).await?;
+        tasks.push(tokio::spawn(http::serve(llm_listener, Some(box_ip), log.clone(), move |request| {
+            llm.clone().handle(request)
+        })));
+    }
     let control_listener = relay::bind_on_gateway(SocketAddr::new(gateway, CONTROL_PORT), wait).await?;
+    // Bound last: the agent waits for this port, so everything else is ready by then.
+    let egress_listener = relay::bind_on_gateway(SocketAddr::new(gateway, EGRESS_PORT), wait).await?;
     // Only the box may use them; the host sees the box's own address (spike item 1).
     let egress = Arc::new(Egress::new(allow, Some(box_ip), log.clone()));
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
-    let handler = llm.clone();
-    tasks.push(tokio::spawn(http::serve(llm_listener, Some(box_ip), log.clone(), move |request| {
-        handler.clone().handle(request)
-    })));
 
     // `git push` in the box arrives here; the gate decides by the box's mode.
     let gate = push::Gate::new(cx, name, &record.repo, log.clone());
@@ -317,13 +451,16 @@ async fn serve(
     })));
 
     // --- 5. The agent starts once the relay answers; then the UI gateway. ---
-    wait_until_healthy(cx, name, box_ip, agent_port).await.map_err(failed)?;
-
-    let agent_address = SocketAddr::new(box_ip, agent_port);
+    let (Some(web), Some(ui_listener)) = (web, ui_listener) else {
+        return Ok((None, None));
+    };
+    wait_until_healthy(cx, name, box_ip, web.port, web.health_path).await.map_err(failed)?;
+    let agent_address = SocketAddr::new(box_ip, web.port);
+    let ui_port = ui_listener.local_addr()?.port();
     let ui = Arc::new(UiGateway::new(
         ui_port,
         agent_address,
-        cx.agent.api_user(),
+        web.api_user,
         password,
         relay::random_token(32)?,
         relay::random_token(32)?,
@@ -331,27 +468,38 @@ async fn serve(
     ));
     let handler = ui.clone();
     tasks.push(tokio::spawn(http::serve(ui_listener, None, log, move |request| handler.clone().handle(request))));
-    Ok((ui, agent_address))
+    Ok((Some(ui), Some(agent_address)))
 }
 
 /// `sandcastle up`: one session, one box, until Ctrl-C.
 pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options: Options) -> Result<()> {
-    let plan = plan(cx, path, options.vendor.as_deref())?;
+    let plan = plan(cx, path, options.vendor.as_deref(), options.agent.as_deref())?;
     if !options.firewall {
         eprintln!("WARNING: --no-firewall: the box can reach other services on this Mac, and");
         eprintln!("         devices on your network may be able to reach the box.");
     }
     let session = Session::open(cx, store, options.firewall.then_some(Prompt::Terminal), &|_| {})?;
     // Other vendors' failures do not matter for this box; its own stops `start`.
-    for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| *vendor != plan.vendor) {
+    for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| Some(vendor) != plan.vendor.as_ref()) {
         eprintln!("Note: vendor {vendor} is not usable in this session: {error}");
     }
     let running = start(cx, &session, plan).await?;
+    let agent = cx.agent(Some(&running.agent))?;
 
-    let login_url = running.login_url(cx)?;
-    println!("Box {} is up for {}", running.name, running.repo.display());
-    println!("  Open this link to chat (it works once): {login_url}");
-    println!("  Vendor: {}", running.vendor);
+    let url = running.open_url(cx)?;
+    println!("Box {} is up for {} ({})", running.name, running.repo.display(), agent.title());
+    if running.ui.is_some() {
+        println!("  Open this link to chat (it works once): {url}");
+    } else {
+        if running.needs_login(cx)? {
+            println!("  Log in first, in another terminal: sandcastle claude-login --path {}", shell_word(&running.repo));
+        }
+        println!("  Talk to it in the Claude app or at {url} (Remote Control).");
+        println!("  Or on a terminal: sandcastle claude --path {}", shell_word(&running.repo));
+    }
+    if let Some(vendor) = &running.vendor {
+        println!("  Vendor: {vendor}");
+    }
     println!("  Allowed hosts: {}", running.allowed_hosts.join(", "));
     if state::is_repo(&running.repo) {
         println!("  The agent works on its own clone. `sandcastle fetch` (in another terminal) brings its commits here.");
@@ -360,30 +508,41 @@ pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options
         println!("  from the folder is in it. To get the agent's commits later, run `git init` here, then `sandcastle fetch`.");
     }
     println!("Press Ctrl-C to stop the box.");
-    if options.open_browser {
+    if options.open_browser && running.ui.is_some() {
         // `open` is the macOS way to hand a URL to the default browser.
-        let _ = std::process::Command::new("open").arg(&login_url).status();
+        let _ = std::process::Command::new("open").arg(&url).status();
     }
 
     let reason = wait_for_stop(cx, &running.name).await;
-    println!("\n{reason} The LLM relay forwarded {} requests.", running.llm_requests());
+    if running.llm.is_some() {
+        println!("\n{reason} The LLM relay forwarded {} requests.", running.llm_requests());
+    } else {
+        println!("\n{reason}");
+    }
     running.stop(cx, &session)
 }
 
+/// A path as one word for a shell command the owner copies.
+fn shell_word(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
 /// The hardened box from CLAUDE.md 2.3.
+#[allow(clippy::too_many_arguments)]
 fn box_spec(
-    cx: &App<'_>,
+    agent: &dyn Agent,
     config: &Config,
     record: &BoxRecord,
     image: &str,
     config_dir: &Path,
     source: Option<&Path>,
     gateway: IpAddr,
+    with_llm: bool,
     password: &str,
 ) -> BoxSpec {
-    let agent = cx.agent;
     let gateway = gateway.to_string();
-    let launch = agent.launch(password, (&gateway, LLM_PORT));
+    // The egress port is the relay's last to listen (see `serve`).
+    let launch = agent.launch(password, (&gateway, EGRESS_PORT));
     let proxy = format!("http://{gateway}:{EGRESS_PORT}");
 
     let mut spec = BoxSpec::new(&record.name, image);
@@ -394,8 +553,9 @@ fn box_spec(
         spec.env.push((variable.into(), proxy.clone()));
     }
     // The LLM relay is reached directly, not through the proxy.
-    spec.env.push(("NO_PROXY".into(), gateway.clone()));
-    spec.env.push(("no_proxy".into(), gateway));
+    let no_proxy = if with_llm { gateway } else { "localhost,127.0.0.1".to_string() };
+    spec.env.push(("NO_PROXY".into(), no_proxy.clone()));
+    spec.env.push(("no_proxy".into(), no_proxy));
     spec.env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
 
     spec.network = Network::Named(record.network());
@@ -448,14 +608,13 @@ async fn box_address(cx: &App<'_>, name: &str) -> Result<IpAddr> {
     }
 }
 
-async fn wait_until_healthy(cx: &App<'_>, name: &str, address: IpAddr, port: u16) -> Result<()> {
+async fn wait_until_healthy(cx: &App<'_>, name: &str, address: IpAddr, port: u16, path: &'static str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if cx.runtime.inspect(name)?.state != BoxState::Running {
             bail!("the box stopped while the agent was starting");
         }
-        let path = cx.agent.health_path().to_string();
-        let status = tokio::task::spawn_blocking(move || http_status(address, port, &path)).await?;
+        let status = tokio::task::spawn_blocking(move || http_status(address, port, path)).await?;
         if status == Some(200) {
             return Ok(());
         }
@@ -556,6 +715,15 @@ mod tests {
         // A box from before vendors, or whose vendor was renamed, with one vendor left.
         assert_eq!(choose_vendor(&one, None, Some("gone")).unwrap(), "default");
         assert!(choose_vendor(&[], None, None).is_err());
+    }
+
+    #[test]
+    fn a_box_keeps_its_agent() {
+        assert_eq!(choose_agent(None, None, "opencode").unwrap(), "opencode");
+        assert_eq!(choose_agent(Some("claude-code"), None, "opencode").unwrap(), "claude-code");
+        assert_eq!(choose_agent(None, Some("claude-code"), "opencode").unwrap(), "claude-code");
+        assert_eq!(choose_agent(Some("claude-code"), Some("claude-code"), "opencode").unwrap(), "claude-code");
+        assert!(choose_agent(Some("opencode"), Some("claude-code"), "opencode").unwrap_err().to_string().contains("delete the box"));
     }
 
     #[test]

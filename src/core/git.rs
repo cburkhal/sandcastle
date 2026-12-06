@@ -72,7 +72,7 @@ fn url_has_credentials(value: &str) -> bool {
 /// (`has_source` false) the box gets an empty folder to start in; the agent
 /// can create or clone a repository there.
 pub fn seed(cx: &App, box_name: &str, has_source: bool) -> Result<()> {
-    let repo_dir = cx.agent.repo_dir();
+    let repo_dir = cx.box_agent(box_name)?.repo_dir();
     let run = |args: &[&str]| -> Result<bool> {
         let command: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         Ok(cx.runtime.exec(box_name, &command, None)?.success)
@@ -141,7 +141,8 @@ pub fn fetch(cx: &App, path: &Path) -> Result<()> {
 /// transport. Plain data, so code without access to the runtime (the relay's
 /// push handler) can fetch too.
 pub fn upload_pack_command(cx: &App, box_name: &str) -> Vec<String> {
-    cx.runtime.exec_argv(box_name, &["git", "upload-pack", &cx.agent.repo_dir()])
+    let repo_dir = cx.box_agent(box_name).unwrap_or(cx.default_agent()).repo_dir();
+    cx.runtime.exec_argv(box_name, &["git", "upload-pack", &repo_dir])
 }
 
 /// Fetch every branch of the box into `refs/remotes/sandcastle/*` of `repo`.
@@ -183,7 +184,7 @@ pub fn fetch_refs(cx: &App, path: &Path) -> Result<Vec<String>> {
         bail!("box {name} is not running; start it with `sandcastle up`, then fetch from another terminal");
     }
 
-    let repo_dir = cx.agent.repo_dir();
+    let repo_dir = cx.box_agent(&name)?.repo_dir();
     let has_repo = cx.runtime.exec(&name, &["test".into(), "-d".into(), format!("{repo_dir}/.git")], None)?.success;
     if !has_repo {
         bail!("the agent has no Git repository in {repo_dir} yet, so there is nothing to fetch");

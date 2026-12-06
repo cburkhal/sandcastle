@@ -392,7 +392,17 @@ pub fn approve(cx: &App, path: &Path, branch: &str) -> Result<Published> {
 
 /// Instructions every chat in the box starts with. They do not depend on the
 /// push mode: `git push` itself answers with what happened.
-pub fn instructions(has_source: bool, allowed_hosts: &[String]) -> String {
+/// `own_login`: the agent keeps its own login to its model service in the
+/// box (Claude Code); the text then names that one exception.
+pub fn instructions(has_source: bool, allowed_hosts: &[String], own_login: bool) -> String {
+    let credentials = if own_login {
+        "- There are no credentials here apart from your own login to your model service: no Git credentials, no \
+         SSH keys, no API keys. Never read, print or copy that login. Do not ask for other credentials and do not \
+         try to configure them.\n"
+    } else {
+        "- There are no credentials here: no Git credentials, no SSH keys, no API keys. Do not ask for them and do \
+         not try to configure them.\n"
+    };
     let git = if has_source {
         format!(
             "## Git\n\n\
@@ -419,8 +429,7 @@ pub fn instructions(has_source: bool, allowed_hosts: &[String]) -> String {
         "# You are working inside a sandcastle box\n\n\
          This is an isolated virtual machine on the owner's Mac. Inside it you may run any command without asking.\n\n\
          ## Limits\n\n\
-         - There are no credentials here: no Git credentials, no SSH keys, no API keys. Do not ask for them and do \
-         not try to configure them.\n\
+         {credentials}\
          - The network reaches only these hosts: {}. Every other host fails. Do not retry or look for a way around \
          it; tell the user which host you needed, and they can allow it.\n\
          - Docker is not available.\n\n\
@@ -606,9 +615,10 @@ mod tests {
 
     #[test]
     fn instructions_explain_push_only_with_a_host_repo() {
-        let with = instructions(true, &["registry.npmjs.org".into(), "github.com".into()]);
+        let with = instructions(true, &["registry.npmjs.org".into(), "github.com".into()], false);
         assert!(with.contains("git push origin <branch>") && with.contains("registry.npmjs.org, github.com"));
-        assert!(!instructions(false, &[]).contains("git push"));
+        assert!(!instructions(false, &[], false).contains("git push"));
+        assert!(instructions(true, &[], true).contains("Never read, print or copy that login"));
     }
 
     #[test]

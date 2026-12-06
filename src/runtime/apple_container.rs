@@ -312,6 +312,15 @@ impl SandboxRuntime for AppleContainer {
         argv
     }
 
+    fn exec_terminal(&self, name: &str, command: &[String]) -> Result<bool> {
+        let status = Command::new(BIN)
+            .args(["exec", "--interactive", "--tty", name])
+            .args(command)
+            .status()
+            .with_context(|| format!("could not start `{BIN}`; is Apple container installed?"))?;
+        Ok(status.success())
+    }
+
     fn remove(&self, name: &str) -> Result<()> {
         if self.inspect(name)?.state != BoxState::Missing {
             call_ok(&strings(&["delete", "--force", name]))?;

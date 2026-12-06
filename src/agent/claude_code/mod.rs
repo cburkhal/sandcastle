@@ -1,0 +1,169 @@
+//! Claude Code as the agent, with the owner's Claude subscription and driven
+//! from the Claude app through Remote Control. Behaviour from spike items 10
+//! and 11 (Claude Code 2.1.x):
+//! - it runs under the box's hardening; the login is stored under
+//!   `~/.claude` in the home volume and survives restarts,
+//! - Remote Control needs a full login (`claude auth login`), not a
+//!   long-lived token from `claude setup-token`,
+//! - it needs `api.anthropic.com` and, for the login, `platform.claude.com`.
+//!   `mcp-proxy.anthropic.com` would bring the owner's claude.ai connectors
+//!   into the box and stays off the allowlist (owner decision, 2026-12-06).
+//!
+//! Not verified yet: Remote Control as the box's main process with a
+//! pseudo-terminal from `script`, and managed settings read from
+//! `/etc/claude-code`.
+
+use serde_json::json;
+
+use super::{Agent, ConfigFile, ImageSource, Launch, Login};
+
+/// Must match the version in package.json and package-lock.json.
+const VERSION: &str = "2.1.337";
+/// Where Claude Code on Linux reads managed settings and the managed
+/// `CLAUDE.md`, which the agent cannot change.
+const CONFIG_DIR: &str = "/etc/claude-code";
+const HOME: &str = "/home/agent";
+/// Written by the login command once the login and the first start in the
+/// box's folder are done; the entrypoint waits for it.
+const READY: &str = "/home/agent/.sandcastle-login-done";
+const CREDENTIALS: &str = "/home/agent/.claude/.credentials.json";
+
+pub struct ClaudeCode;
+
+impl Agent for ClaudeCode {
+    fn kind(&self) -> &'static str {
+        "claude-code"
+    }
+
+    fn title(&self) -> &'static str {
+        "Claude Code"
+    }
+
+    fn image(&self) -> ImageSource {
+        ImageSource {
+            tag: format!("sandcastle-claude-code:{VERSION}"),
+            containerfile: include_str!("Containerfile"),
+            files: vec![("package.json", include_str!("package.json")), ("package-lock.json", include_str!("package-lock.json"))],
+        }
+    }
+
+    fn uses_vendor(&self) -> bool {
+        false
+    }
+
+    fn hosts(&self) -> &'static [&'static str] {
+        &["api.anthropic.com", "platform.claude.com"]
+    }
+
+    fn remote_url(&self) -> Option<&'static str> {
+        Some("https://claude.ai/code")
+    }
+
+    fn login(&self) -> Option<Login> {
+        let script = format!(
+            "cd {repo} || exit 1\n\
+             echo 'Step 1 of 2: log in with your Claude subscription (Pro or Max), not an API key.'\n\
+             claude auth login || exit 1\n\
+             echo\n\
+             echo 'Step 2 of 2: Claude Code starts once in the box folder. Confirm the folder if it asks,'\n\
+             echo 'then type /exit. Afterwards the box starts Remote Control by itself.'\n\
+             claude\n\
+             test -s {CREDENTIALS} && touch {READY} && echo 'Done. You can close this window.'\n",
+            repo = self.repo_dir()
+        );
+        Some(Login {
+            check: vec!["test".into(), "-e".into(), READY.into()],
+            command: vec!["bash".into(), "-c".into(), script],
+        })
+    }
+
+    fn terminal(&self) -> Option<Vec<String>> {
+        Some(vec!["bash".into(), "-c".into(), format!("cd {} && exec claude", self.repo_dir())])
+    }
+
+    fn uid(&self) -> u32 {
+        1001
+    }
+
+    fn home(&self) -> &str {
+        HOME
+    }
+
+    fn workspace(&self) -> &str {
+        "/workspace"
+    }
+
+    fn config_dir(&self) -> &str {
+        CONFIG_DIR
+    }
+
+    fn config(&self, _llm_base_url: Option<&str>, _models: &[String], instructions: &str) -> Vec<ConfigFile> {
+        // Claude Code's own permission prompts stay on, answered in the
+        // Claude app (owner decision, 2026-12-06); nobody in the box can
+        // turn them off.
+        let settings = json!({
+            "permissions": { "disableBypassPermissionsMode": "disable" },
+        });
+        vec![
+            ConfigFile {
+                name: "managed-settings.json",
+                content: serde_json::to_string_pretty(&settings).expect("JSON values serialize"),
+            },
+            // The managed CLAUDE.md is read in every session, whatever the
+            // repo's own CLAUDE.md says.
+            ConfigFile { name: "CLAUDE.md", content: instructions.to_string() },
+        ]
+    }
+
+    fn launch(&self, _password: &str, wait_for: (&str, u16)) -> Launch {
+        let (host, port) = wait_for;
+        // Remote Control needs a terminal; `script` (util-linux, in the base
+        // image) gives it one. It starts only once the owner has logged in.
+        let script = format!(
+            "until (exec 3<>/dev/tcp/{host}/{port}) 2>/dev/null; do sleep 0.2; done; \
+             export PATH={CONFIG_DIR}/bin:$PATH; cd {repo} || exit 1; \
+             until test -e {READY}; do sleep 2; done; \
+             exec script -qfec 'claude remote-control' /dev/null",
+            repo = self.repo_dir()
+        );
+        Launch {
+            command: vec!["bash".into(), "-c".into(), script],
+            env: vec![
+                ("HOME".to_string(), HOME.to_string()),
+                ("DISABLE_AUTOUPDATER".to_string(), "1".to_string()),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(), "1".to_string()),
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_pins_the_same_version_as_the_tag() {
+        let image = ClaudeCode.image();
+        assert!(image.tag.ends_with(VERSION));
+        for (name, content) in &image.files {
+            assert!(content.contains(&format!("\"{VERSION}\"")) || content.contains(&format!("-{VERSION}.tgz")), "{name}");
+        }
+        assert!(image.containerfile.contains("npm ci"));
+    }
+
+    #[test]
+    fn connectors_stay_out_and_prompts_stay_on() {
+        assert!(!ClaudeCode.hosts().iter().any(|host| host.contains("mcp")));
+        let files = ClaudeCode.config(None, &[], "RULES");
+        assert!(files[0].content.contains("disableBypassPermissionsMode"));
+        assert_eq!((files[1].name, files[1].content.as_str()), ("CLAUDE.md", "RULES"));
+    }
+
+    #[test]
+    fn remote_control_starts_after_the_relay_and_the_login() {
+        let script = &ClaudeCode.launch("", ("192.168.128.1", 4181)).command[2];
+        let relay = script.find("/dev/tcp/192.168.128.1/4181").unwrap();
+        let login = script.find(READY).unwrap();
+        assert!(relay < login && login < script.find("claude remote-control").unwrap());
+    }
+}

@@ -87,16 +87,20 @@ pfctl -f {PF_CONF} >/dev/null 2>&1"#
 
 /// The rules for one box, by bridge interface so that IPv6 is covered too.
 /// Verified in spike item 9.
-pub fn rules(interface: &str, subnet: &str, gateway: IpAddr, relay_ports: &[u16], agent_port: u16) -> Vec<String> {
+/// `agent_port`: the agent's web UI in the box, if it has one.
+pub fn rules(interface: &str, subnet: &str, gateway: IpAddr, relay_ports: &[u16], agent_port: Option<u16>) -> Vec<String> {
     let ports: Vec<String> = relay_ports.iter().map(u16::to_string).collect();
-    vec![
+    let mut rules = vec![
         // The box may talk to the relay, and to nothing else on this Mac.
         format!("pass in quick on {interface} inet proto tcp from {subnet} to {gateway} port {{ {} }}", ports.join(", ")),
+    ];
+    if let Some(agent_port) = agent_port {
         // Only the Mac itself may talk to the agent; forwarded LAN traffic may not.
-        format!("pass out quick on {interface} inet proto tcp from {gateway} to {subnet} port {agent_port} keep state"),
-        format!("block return in quick on {interface} all"),
-        format!("block return out quick on {interface} all"),
-    ]
+        rules.push(format!("pass out quick on {interface} inet proto tcp from {gateway} to {subnet} port {agent_port} keep state"));
+    }
+    rules.push(format!("block return in quick on {interface} all"));
+    rules.push(format!("block return out quick on {interface} all"));
+    rules
 }
 
 /// Name of the host interface that carries `gateway`, from `ifconfig` output.
@@ -366,7 +370,7 @@ mod tests {
 
     #[test]
     fn rules_match_the_set_verified_in_the_spike() {
-        let rules = rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4180, 4181], 4096);
+        let rules = rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4180, 4181], Some(4096));
         assert_eq!(
             rules,
             [
@@ -376,6 +380,10 @@ mod tests {
                 "block return out quick on bridge100 all",
             ]
         );
+        // An agent without a web UI: nothing goes from the Mac into the box.
+        let rules = super::rules("bridge100", "192.168.128.0/24", "192.168.128.1".parse().unwrap(), &[4181, 4182], None);
+        assert_eq!(rules.len(), 3);
+        assert!(!rules.iter().any(|rule| rule.starts_with("pass out")));
     }
 
     /// A helper with a fake `pfctl` that records its calls in `<dir>/calls`.

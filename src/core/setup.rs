@@ -31,7 +31,7 @@ pub fn image_state(cx: &App) -> ImageState {
     if !cx.runtime.requirements().iter().all(|requirement| requirement.met) {
         return ImageState::NoRuntime;
     }
-    match cx.runtime.image_digest(&cx.agent.image().tag) {
+    match cx.runtime.image_digest(&cx.default_agent().image().tag) {
         Ok(Some(_)) => ImageState::Built,
         Ok(None) => ImageState::Missing,
         Err(_) => ImageState::Unknown,

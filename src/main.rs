@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
 
-use sandcastle::agent::opencode::OpenCode;
 use sandcastle::core::git::REMOTE;
 use sandcastle::core::lifecycle::{self, App};
 use sandcastle::core::state::{self, PushMode};
@@ -47,6 +46,23 @@ enum Command {
         /// for later starts. Needed once when several vendors are configured.
         #[arg(long)]
         vendor: Option<String>,
+        /// The agent of a new box: opencode (default) or claude-code (your
+        /// Claude subscription, through Remote Control). Fixed per box
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Log a Claude Code box in to your Claude subscription, once per box.
+    /// The box must be running
+    ClaudeLogin {
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Claude Code on this terminal, inside the running box
+    Claude {
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
     /// Stop the box for a repo; its volumes are kept
     Down {
@@ -115,17 +131,19 @@ fn run(cli: Cli) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
     // One implementation per module so far; the config names them (`kind`).
     let runtime = AppleContainer::new();
-    let agent = OpenCode;
-    let cx = App { home: &home, runtime: &runtime, agent: &agent };
+    let agents = sandcastle::agent::all();
+    let cx = App { home: &home, runtime: &runtime, agents: &agents };
     // Every command talks to the runtime, and its service is down after a reboot.
     cx.runtime.ensure_started()?;
 
     match cli.command {
         Command::Init { no_firewall } => lifecycle::init(&cx, !no_firewall),
         Command::Doctor => lifecycle::doctor(&cx),
-        Command::Up { path, no_browser, no_firewall, vendor } => {
-            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall, vendor })
+        Command::Up { path, no_browser, no_firewall, vendor, agent } => {
+            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall, vendor, agent })
         }
+        Command::ClaudeLogin { path } => sandcastle::core::up::log_in(&cx, &path),
+        Command::Claude { path } => sandcastle::core::up::terminal(&cx, &path),
         Command::Down { path } => lifecycle::down(&cx, &path),
         Command::Ls => lifecycle::list(&cx),
         Command::Fetch { path } => sandcastle::core::git::fetch(&cx, &path),

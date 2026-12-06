@@ -10,9 +10,6 @@ use serde::{Deserialize, Serialize};
 /// Written by `sandcastle init` when no config exists yet.
 pub const DEFAULT_CONFIG: &str = r#"# sandcastle configuration. Secret references only, never secret values.
 
-[agent]
-kind = "opencode"
-
 [runtime]
 kind = "apple-container"
 
@@ -44,7 +41,9 @@ memory = "4G"
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub agent: Kind,
+    /// From before the agent was chosen per box; accepted and ignored.
+    #[serde(default)]
+    pub agent: Option<Kind>,
     pub runtime: Kind,
     #[serde(default = "default_secrets")]
     pub secrets: Kind,
@@ -111,9 +110,6 @@ pub fn path(home: &Path) -> PathBuf {
 pub fn parse(text: &str) -> Result<Config> {
     let config: Config = toml::from_str(text)?;
     // One implementation per module exists so far; name anything else clearly.
-    if config.agent.kind != "opencode" {
-        bail!("unknown agent kind \"{}\" (supported: \"opencode\")", config.agent.kind);
-    }
     if config.runtime.kind != "apple-container" {
         bail!("unknown runtime kind \"{}\" (supported: \"apple-container\")", config.runtime.kind);
     }
@@ -382,7 +378,7 @@ mod tests {
     #[test]
     fn default_config_parses() {
         let config = parse(DEFAULT_CONFIG).unwrap();
-        assert_eq!(config.agent.kind, "opencode");
+        assert_eq!(config.agent, None, "the agent is chosen per box");
         assert_eq!(config.limits, Limits::default());
         assert_eq!(config.egress, Egress::default());
         assert_eq!(config.llm, None, "the gateway URL is for the user to fill in");
@@ -494,7 +490,8 @@ mod tests {
 
     #[test]
     fn unknown_kinds_and_keys_are_rejected() {
-        assert!(parse("[agent]\nkind = \"other\"\n[runtime]\nkind = \"apple-container\"\n").is_err());
+        // The agent is chosen per box now; an old [agent] section is ignored.
+        assert!(parse("[agent]\nkind = \"other\"\n[runtime]\nkind = \"apple-container\"\n").is_ok());
         assert!(parse("[agent]\nkind = \"opencode\"\n[runtime]\nkind = \"docker\"\n").is_err());
         assert!(parse("[agent]\nkind = \"opencode\"\ntypo = 1\n[runtime]\nkind = \"apple-container\"\n").is_err());
     }

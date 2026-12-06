@@ -178,6 +178,25 @@ packaging/bundle.sh                       # build sandcastle.app with the CLI in
 - `packaging/bundle.sh` needs the Tauri bundler: `cargo install tauri-cli --version "^2" --locked` (the release workflow downloads the prebuilt binary instead). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set (see `packaging/RELEASE.md`); otherwise open it with right-click > Open.
 - Planned install of the app, once signed releases exist: `brew install --cask cburkhal/tap/sandcastle` (template in `packaging/homebrew/`).
 
+### Claude Code boxes (your Claude subscription)
+
+A box can run Claude Code instead of OpenCode, with your Claude Pro or Max subscription. You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. Claude Code's own permission prompts stay on and show up in the Claude app.
+
+```
+sandcastle up --agent claude-code          # first start builds its image (a few minutes)
+sandcastle claude-login                    # in another terminal, once per box
+sandcastle claude                          # optional: Claude Code on this terminal, in the box
+```
+
+In the app: `+`, then "Claude (subscription)". The box shows "Log in to Claude"; the button copies the login command and opens Terminal. The login asks you to log in with your subscription, then starts Claude Code once in the box's folder so you can confirm it; type `/exit` and the box starts Remote Control by itself.
+
+What is different from an OpenCode box:
+
+- The login stays in the box's home volume, so it is not needed again after a restart. It is gone after delete or `reset`. It is a full login: if it leaked, someone could use your subscription until you revoke it in your Claude account settings. Keep two-step login on your Claude account: whoever controls the account can drive the box.
+- The box may also reach `api.anthropic.com` and `platform.claude.com`. Your claude.ai connectors (`mcp-proxy.anthropic.com`) stay blocked.
+- A box keeps its agent. To switch, delete the box and start it again.
+- Claude Code is pinned and updates only with sandcastle.
+
 ### Getting the agent's work
 
 The agent never writes to your repo. It works on its own clone inside the box, made from your repo's committed history; untracked files such as `.env` stay on your Mac. While the box is running, from another terminal in the repo:
