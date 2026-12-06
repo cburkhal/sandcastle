@@ -82,6 +82,38 @@ async function run(what, action) {
   return ok;
 }
 
+// The agent's login steps while it runs in Terminal: done ones ticked, the
+// current one with what to do, later ones quiet. Redrawn only on change.
+let drawnLoginSteps = "";
+function renderLoginSteps(box) {
+  const steps = box.needs_login ? box.login_steps : [];
+  $("login-steps").hidden = steps.length === 0;
+  const drawn = JSON.stringify([box.name, steps, box.login_done]);
+  if (drawn === drawnLoginSteps) return;
+  drawnLoginSteps = drawn;
+  $("login-steps").replaceChildren(...steps.map((step, index) => {
+    const state = index < box.login_done ? "done" : index === box.login_done ? "todo" : "later";
+    const item = document.createElement("li");
+    item.className = state;
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = state === "done" ? "✓" : String(index + 1);
+    const text = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = step.title;
+    text.append(title);
+    if (state === "todo") {
+      const hint = document.createElement("span");
+      hint.className = "hint";
+      hint.textContent = step.hint;
+      text.append(hint);
+    }
+    item.append(mark, text);
+    return item;
+  }));
+}
+
 async function refresh() {
   if (busy) return;
   try {
@@ -212,7 +244,7 @@ function render() {
     const mine = working && busy.box === box.name;
     $("box-state").textContent = mine && busy.kind === "start" ? "Starting…"
       : mine && busy.kind === "stop" ? "Stopping…"
-      : box.needs_login ? "Running. Log in to Claude once for this box; the button opens Terminal with the command."
+      : box.needs_login ? "Running. Log in to Claude once for this box: the button opens Terminal, and the steps below follow along."
       : box.running && box.remote_url ? `Running ${box.agent_title}. Talk to it in the Claude app (Remote Control).`
       : box.running ? "Running" : "Stopped. Start it in the list on the left to chat or fetch.";
     renderPublishing(box, working);
@@ -235,6 +267,7 @@ function render() {
     if (terminalNote.box !== box.name) terminalNote = { box: null, text: "" };
     $("terminal-note").hidden = terminalNote.text === "";
     $("terminal-note").textContent = terminalNote.text;
+    renderLoginSteps(box);
     $("fetch").disabled = working || !box.running;
   }
 }

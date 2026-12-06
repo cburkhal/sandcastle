@@ -15,7 +15,7 @@
 
 use serde_json::json;
 
-use super::{Agent, ConfigFile, ImageSource, Launch, Login};
+use super::{Agent, ConfigFile, ImageSource, Launch, Login, LoginStep};
 
 /// Must match the version in package.json and package-lock.json.
 const VERSION: &str = "2.1.337";
@@ -28,6 +28,9 @@ const REMOTE_URL: &str = "https://claude.ai/code";
 /// box's folder are done; the entrypoint waits for it.
 const READY: &str = "/home/agent/.sandcastle-login-done";
 const CREDENTIALS: &str = "/home/agent/.claude/.credentials.json";
+/// Claude Code's own settings, where it records the folder trust and the
+/// answer to "Enable Remote Control?" (`remoteDialogSeen`), 2.1.337.
+const GLOBAL_CONFIG: &str = "/home/agent/.claude.json";
 
 pub struct ClaudeCode;
 
@@ -62,42 +65,72 @@ impl Agent for ClaudeCode {
 
     /// Remote Control prints where it can be reached: a session
     /// (`https://claude.ai/code/session_...`) or its environment
-    /// (`https://claude.ai/code?environment=env_...`). The newest one wins.
+    /// (`https://claude.ai/code?environment=env_...`). It draws them as
+    /// terminal hyperlinks, so a link sits between escape sequences, not
+    /// spaces. The newest session wins, else the newest environment.
     fn session_url(&self, output: &str) -> Option<String> {
-        output
-            .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
-            .map(|word| word.trim_end_matches(['.', ',', ';', ':']))
-            .filter(|word| word.len() > REMOTE_URL.len() + 1 && word.starts_with(REMOTE_URL))
-            .filter(|word| matches!(word.as_bytes()[REMOTE_URL.len()], b'/' | b'?'))
-            .find(|word| word[REMOTE_URL.len() + 1..].chars().all(|c| c.is_ascii_alphanumeric() || "_-=&/".contains(c)))
-            .map(str::to_string)
+        const MARK: &str = "claude.ai/code";
+        let links: Vec<String> = output
+            .match_indices(MARK)
+            .filter_map(|(at, _)| {
+                let rest = &output[at + MARK.len()..];
+                let tail: String =
+                    rest.chars().take_while(|c| c.is_ascii_alphanumeric() || "_-=&/?".contains(*c)).collect();
+                let id = tail.strip_prefix("/session_").map(|id| ("/session_", id));
+                let id = id.or_else(|| tail.strip_prefix("?environment=").map(|id| ("?environment=", id)));
+                let (kind, id) = id?;
+                let id: String = id.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                (!id.is_empty()).then(|| format!("{REMOTE_URL}{kind}{id}"))
+            })
+            .collect();
+        let newest = |kind: &str| links.iter().rev().find(|link| link.contains(kind)).cloned();
+        newest("/session_").or_else(|| newest("?environment="))
     }
 
     fn login(&self) -> Option<Login> {
-        // Remote Control asks once whether to enable it and keeps the answer
-        // in the home volume; the box has no keyboard, so it is asked here.
-        // The INT trap lets Ctrl-C end Remote Control without ending this
-        // script (a trap with a command is reset to default in children).
+        let repo = self.repo_dir();
+        // `claude remote-control` asks for the folder trust and whether to
+        // enable it, once each, as plain lines (no full-screen view), and
+        // keeps the answers in the home volume. The box has no keyboard, so
+        // this is where they are answered. The INT trap lets Ctrl-C end
+        // Remote Control without ending this script (a trap with a command
+        // is reset to default in children).
         let script = format!(
             "trap 'true' INT\n\
              cd {repo} || exit 1\n\
-             echo 'Step 1 of 3: log in with your Claude subscription (Pro or Max), not an API key.'\n\
+             echo 'Step 1 of 3: sign in with your Claude subscription (Pro or Max), not an API key.'\n\
              claude auth login || exit 1\n\
              echo\n\
-             echo 'Step 2 of 3: Claude Code starts once in the box folder. Confirm the folder if it asks,'\n\
-             echo 'then type /exit and press Enter. Nothing else to do in it.'\n\
-             read -r -p 'Press Enter to start Claude Code. ' _\n\
-             claude\n\
+             echo 'Step 2 of 3: answer y to trust the folder and y to enable Remote Control.'\n\
+             echo 'Step 3 of 3: when Remote Control shows its link, press Ctrl-C.'\n\
              echo\n\
-             echo 'Step 3 of 3: Remote Control starts once. Answer y when it asks to enable it.'\n\
-             echo 'When it shows that it is ready, press Ctrl-C. Afterwards the box starts it by itself.'\n\
-             read -r -p 'Press Enter to start Remote Control. ' _\n\
              claude remote-control\n\
-             test -s {CREDENTIALS} && touch {READY} && echo 'Done. You can close this window.'\n",
-            repo = self.repo_dir()
+             test -s {CREDENTIALS} && touch {READY} && echo && echo 'Done. You can close this window; the box starts Remote Control by itself.'\n"
+        );
+        // Done steps, read from what Claude Code stores. The marker wins, so
+        // a changed settings format cannot keep a finished login open.
+        let progress = format!(
+            "test -e {READY} && {{ echo 3; exit; }}\n\
+             test -s {CREDENTIALS} || {{ echo 0; exit; }}\n\
+             node -e 'const c = JSON.parse(require(\"fs\").readFileSync(\"{GLOBAL_CONFIG}\", \"utf8\")); \
+             process.exit(c.remoteDialogSeen && c.projects?.[\"{repo}\"]?.hasTrustDialogAccepted ? 0 : 1)' 2>/dev/null && echo 2 || echo 1\n"
         );
         Some(Login {
-            check: vec!["test".into(), "-e".into(), READY.into()],
+            steps: vec![
+                LoginStep {
+                    title: "Sign in to Claude",
+                    hint: "In the Terminal window: open the link, sign in with your Claude subscription (Pro or Max, not an API key) and paste the code back.",
+                },
+                LoginStep {
+                    title: "Trust the folder and enable Remote Control",
+                    hint: "In the Terminal window: answer y to both questions.",
+                },
+                LoginStep {
+                    title: "Stop the trial run",
+                    hint: "When Remote Control shows its link in the Terminal window, press Ctrl-C there. The box then starts Remote Control by itself; close the window.",
+                },
+            ],
+            progress: vec!["bash".into(), "-c".into(), progress],
             command: vec!["bash".into(), "-c".into(), script],
         })
     }
@@ -123,9 +156,10 @@ impl Agent for ClaudeCode {
     }
 
     fn config(&self, _llm_base_url: Option<&str>, _models: &[String], instructions: &str) -> Vec<ConfigFile> {
-        // Claude Code's own permission prompts stay on, answered in the
-        // Claude app (owner decision, 2026-12-06); nobody in the box can
-        // turn them off.
+        // Sessions run in auto mode (Remote Control's start sets it): Claude
+        // Code's classifier approves lower-risk actions and blocks the rest
+        // (owner decision, 2026-12-06; the box is the safety layer). Turning
+        // all checks off stays impossible from inside the box.
         let settings = json!({
             "permissions": { "disableBypassPermissionsMode": "disable" },
         });
@@ -152,7 +186,7 @@ impl Agent for ClaudeCode {
              export PATH={CONFIG_DIR}/bin:$PATH; cd {repo} || exit 1; \
              until test -e {READY}; do sleep 2; done; \
              echo 'sandcastle: starting Remote Control'; \
-             tail -f /dev/null | script -qfec 'claude remote-control' /dev/null; \
+             tail -f /dev/null | script -qfec 'claude remote-control --permission-mode auto' /dev/null; \
              status=$?; echo \"sandcastle: Remote Control ended with exit status $status\"; exit $status",
             repo = self.repo_dir()
         );
@@ -206,17 +240,59 @@ mod tests {
     fn the_newest_session_link_wins() {
         assert_eq!(ClaudeCode.session_url("no link here"), None);
         assert_eq!(ClaudeCode.session_url("see https://claude.ai/code for all"), None);
-        assert_eq!(ClaudeCode.session_url("evil https://claude.ai/code.example.com/x"), None);
-        let output = "Ready: https://claude.ai/code?environment=env_01Ab\n\
-                      Session: https://claude.ai/code/session_01XyZ.\n";
+        assert_eq!(ClaudeCode.session_url("https://claude.ai/code/routines"), None);
+        let output = "\u{1b}]8;;https://claude.ai/code?environment=env_01Ab\u{7}env\u{1b}]8;;\u{7}\n\
+                      \u{1b}[2C\u{1b}]8;;https://claude.ai/code/session_01XyZ\u{1b}\\claude.ai/code/session_01XyZ\u{1b}]8;;\u{1b}\\\n\
+                      later https://claude.ai/code?environment=env_02Cd\n";
         assert_eq!(ClaudeCode.session_url(output).as_deref(), Some("https://claude.ai/code/session_01XyZ"));
+        assert_eq!(
+            ClaudeCode.session_url("x https://claude.ai/code?environment=env_02Cd.").as_deref(),
+            Some("https://claude.ai/code?environment=env_02Cd")
+        );
     }
 
     #[test]
-    fn the_login_asks_the_remote_control_question_on_a_terminal() {
-        let script = &ClaudeCode.login().unwrap().command[2];
+    fn the_login_answers_remote_control_on_a_terminal() {
+        let login = ClaudeCode.login().unwrap();
+        let script = &login.command[2];
         assert!(script.starts_with("trap 'true' INT"));
         assert!(script.find("claude remote-control").unwrap() < script.find(READY).unwrap());
+        // No full-screen Claude Code: it covered the instructions.
+        assert!(!script.lines().any(|line| line.trim() == "claude"));
+        assert_eq!(login.steps.len(), 3);
+    }
+
+    #[test]
+    fn login_progress_counts_the_done_steps() {
+        let progress = &ClaudeCode.login().unwrap().progress[2];
+        let mut scratch = std::env::temp_dir();
+        scratch.push(format!("sandcastle-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join(".claude")).unwrap();
+        let dir = scratch.to_str().unwrap();
+        let script = progress.replace(HOME, dir);
+        let run = || {
+            let out = std::process::Command::new("bash").arg("-c").arg(&script).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(run(), "0");
+        std::fs::write(scratch.join(".claude/.credentials.json"), "{}").unwrap();
+        assert_eq!(run(), "1");
+        if std::process::Command::new("node").arg("--version").output().is_ok() {
+            let repo = ClaudeCode.repo_dir();
+            let config = format!(r#"{{"remoteDialogSeen": true, "projects": {{"{repo}": {{"hasTrustDialogAccepted": true}}}}}}"#);
+            std::fs::write(scratch.join(".claude.json"), config).unwrap();
+            assert_eq!(run(), "2");
+        }
+        std::fs::write(scratch.join(".sandcastle-login-done"), "").unwrap();
+        assert_eq!(run(), "3");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn remote_control_sessions_run_in_auto_mode() {
+        let script = &ClaudeCode.launch("", ("192.168.128.1", 4181), "x").command[2];
+        assert!(script.contains("claude remote-control --permission-mode auto"));
     }
 
     #[test]

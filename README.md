@@ -180,7 +180,7 @@ packaging/bundle.sh                       # build sandcastle.app with the CLI in
 
 ### Claude Code boxes (your Claude subscription)
 
-A box can run Claude Code instead of OpenCode, with your Claude Pro or Max subscription. You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. Claude Code's own permission prompts stay on and show up in the Claude app.
+A box can run Claude Code instead of OpenCode, with your Claude Pro or Max subscription. You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. Sessions run in Claude Code's auto mode: it approves lower-risk actions itself and blocks the rest; bypass mode is off.
 
 ```
 sandcastle up --agent claude-code          # first start builds its image (a few minutes)
@@ -188,7 +188,13 @@ sandcastle claude-login                    # in another terminal, once per box
 sandcastle claude                          # optional: Claude Code on this terminal, in the box
 ```
 
-In the app: `+`, then "Claude (subscription)". The box shows "Log in to Claude"; the button copies the login command and opens Terminal. The login asks you to log in with your subscription, then starts Claude Code once in the box's folder so you can confirm it; type `/exit` and the box starts Remote Control by itself.
+In the app: `+`, then "Claude (subscription)". The box shows "Log in to Claude"; the button opens a Terminal window with the login, and the box pane shows the steps and which one you are at:
+
+1. Sign in with your subscription (open the link, paste the code back).
+2. Remote Control starts once: answer `y` to trust the folder and `y` to enable it.
+3. When it shows its link, press Ctrl-C. The box then starts Remote Control by itself; close the window.
+
+"Open in Claude app" opens the box's session; it is listed under the folder name.
 
 What is different from an OpenCode box:
 

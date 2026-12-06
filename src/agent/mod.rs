@@ -43,10 +43,20 @@ pub struct WebUi {
 
 /// An agent that needs its own login in the box, kept in its home volume.
 pub struct Login {
-    /// Exits with 0 once the box is logged in.
-    pub check: Vec<String>,
+    /// The steps the owner goes through, in order, so a front end can show
+    /// where they are while the login runs on a terminal.
+    pub steps: Vec<LoginStep>,
+    /// Prints how many of `steps` are done (0 to all); all done means
+    /// logged in.
+    pub progress: Vec<String>,
     /// Run on a terminal attached to the box; does the login.
     pub command: Vec<String>,
+}
+
+pub struct LoginStep {
+    pub title: &'static str,
+    /// What to do for this step, in a sentence or two.
+    pub hint: &'static str,
 }
 
 /// The agent's configuration file, written on the host and mounted read-only.

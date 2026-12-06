@@ -225,10 +225,18 @@ impl RunningBox {
 
 /// Whether the running box `name` waits for its agent's own login.
 pub fn needs_login(cx: &App, name: &str) -> Result<bool> {
-    match cx.box_agent(name)?.login() {
-        Some(login) => Ok(!cx.runtime.exec(name, &login.check, None)?.success),
-        None => Ok(false),
-    }
+    Ok(login_progress(cx, name)?.is_some_and(|(done, all)| done < all))
+}
+
+/// How many of the agent's login steps are done in the running box `name`,
+/// and how many there are; `None` for an agent without a login.
+pub fn login_progress(cx: &App, name: &str) -> Result<Option<(usize, usize)>> {
+    let Some(login) = cx.box_agent(name)?.login() else {
+        return Ok(None);
+    };
+    let output = cx.runtime.exec(name, &login.progress, None)?;
+    let done = output.stdout.trim().parse::<usize>().unwrap_or(0);
+    Ok(Some((done.min(login.steps.len()), login.steps.len())))
 }
 
 /// Run the agent's login on this terminal, attached to the running box.

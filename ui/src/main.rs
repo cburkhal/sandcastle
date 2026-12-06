@@ -94,19 +94,22 @@ impl Inner {
         App { home: &self.home, runtime: &RUNTIME, agents: &*AGENTS }
     }
 
-    /// Whether the agent in the running box `name` is logged in. A box seen
+    /// How many login steps are done in the running box `name`. A box seen
     /// logged in is not checked again until it starts anew.
-    fn seen_logged_in(&self, cx: &App, name: &str) -> bool {
+    fn login_done(&self, cx: &App, name: &str, all: usize) -> usize {
         if self.logged_in.lock().map(|seen| seen.contains(name)).unwrap_or(false) {
-            return true;
+            return all;
         }
-        let logged_in = matches!(up::needs_login(cx, name), Ok(false));
-        if logged_in {
+        let done = match up::login_progress(cx, name) {
+            Ok(Some((done, _))) => done,
+            _ => 0,
+        };
+        if done >= all {
             if let Ok(mut seen) = self.logged_in.lock() {
                 seen.insert(name.to_string());
             }
         }
-        logged_in
+        done
     }
 
     fn set_progress(&self, step: u8, text: &str) {
@@ -281,8 +284,17 @@ struct BoxView {
     remote_url: Option<String>,
     /// Running, and its agent waits for its own login.
     needs_login: bool,
+    /// The agent's login steps, and how many are done, while it waits.
+    login_steps: Vec<LoginStepView>,
+    login_done: usize,
     /// The agent has a terminal UI (`sandcastle claude`).
     has_terminal: bool,
+}
+
+#[derive(Serialize)]
+struct LoginStepView {
+    title: &'static str,
+    hint: &'static str,
 }
 
 #[derive(Serialize)]
@@ -368,8 +380,15 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         .map(|record| {
             let agent = cx.agent(record.agent.as_deref()).unwrap_or(cx.default_agent());
             let running = boxes.contains_key(&record.name);
+            let login = agent.login().filter(|_| running);
+            let login_steps: Vec<LoginStepView> = login
+                .map(|login| login.steps.into_iter().map(|step| LoginStepView { title: step.title, hint: step.hint }).collect())
+                .unwrap_or_default();
+            let login_done = if login_steps.is_empty() { 0 } else { inner.login_done(&cx, &record.name, login_steps.len()) };
             BoxView {
-            needs_login: running && agent.login().is_some() && !inner.seen_logged_in(&cx, &record.name),
+            needs_login: login_done < login_steps.len(),
+            login_steps,
+            login_done,
             agent: agent.kind().to_string(),
             agent_title: agent.title().to_string(),
             uses_vendor: agent.uses_vendor(),
