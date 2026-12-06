@@ -26,6 +26,7 @@ source "$(dirname "$0")/lib.sh"
 BOX=sc-spike-10
 ANCHOR=sc-spike-10-anchor
 HOME_VOL=sc-spike-10-home
+WORK_VOL=sc-spike-10-work
 IMAGE=sc-spike-claude:dev
 PROXY_PORT=18810
 PROXY_PID=""
@@ -39,6 +40,7 @@ cleanup() {
   else
     container volume rm "$HOME_VOL" >/dev/null 2>&1 || true
   fi
+  container volume rm "$WORK_VOL" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 box_rm "$BOX"; box_rm "$ANCHOR"; net_down
@@ -77,16 +79,16 @@ start_proxy "$GW" "$PROXY_PORT" "$SUBNET" \
 pass "proxy on $PROXY"
 
 # The box as sandcastle would run it. SPIKE_IMAGE is what volume_init uses.
-SPIKE_IMAGE="$IMAGE" volume_init "$HOME_VOL"
+SPIKE_IMAGE="$IMAGE" volume_init "$HOME_VOL" "$WORK_VOL"
 start_box() {
   container run -d --name "$BOX" --network "$NET" --no-dns --read-only --tmpfs /tmp \
     --cap-drop ALL -u 1001 -c 2 -m 2G \
-    -v "$HOME_VOL:/home/agent" \
+    -v "$HOME_VOL:/home/agent" -v "$WORK_VOL:/workspace" \
     -e HOME=/home/agent \
     -e "HTTP_PROXY=$PROXY" -e "HTTPS_PROXY=$PROXY" -e "http_proxy=$PROXY" -e "https_proxy=$PROXY" \
     -e NO_PROXY=localhost,127.0.0.1 -e no_proxy=localhost,127.0.0.1 -e NODE_USE_ENV_PROXY=1 \
-    -e DISABLE_AUTOUPDATER=1 \
-    "$IMAGE" sleep infinity >/dev/null
+    -e DISABLE_AUTOUPDATER=1 -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    "$IMAGE" sleep infinity >/dev/null 2>&1
 }
 # shell: an interactive shell in the box, with the same environment. On the
 # terminal directly: lib.sh sends the script's output through tee, and
@@ -144,7 +146,7 @@ expect_ok "the file the session created is in the box" container exec "$BOX" tes
 
 step "b. Hosts asked for"
 LOG="$STATE_DIR/tinyproxy.log"
-note "allowed (CONNECT):"
+note "asked for (CONNECT, allowed or not):"
 grep -oE 'CONNECT [A-Za-z0-9.-]+:[0-9]+' "$LOG" | sort | uniq -c | sort -rn | sed 's/^/      /' || true
 note "refused:"
 grep -iE 'refused|filtered|denied' "$LOG" | grep -oE '[A-Za-z0-9.-]+\.[a-z]{2,}' | sort | uniq -c | sort -rn | sed 's/^/      /' || echo "      none"
