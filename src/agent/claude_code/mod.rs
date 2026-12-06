@@ -85,11 +85,13 @@ impl Agent for ClaudeCode {
              claude auth login || exit 1\n\
              echo\n\
              echo 'Step 2 of 3: Claude Code starts once in the box folder. Confirm the folder if it asks,'\n\
-             echo 'then type /exit.'\n\
+             echo 'then type /exit and press Enter. Nothing else to do in it.'\n\
+             read -r -p 'Press Enter to start Claude Code. ' _\n\
              claude\n\
              echo\n\
              echo 'Step 3 of 3: Remote Control starts once. Answer y when it asks to enable it.'\n\
              echo 'When it shows that it is ready, press Ctrl-C. Afterwards the box starts it by itself.'\n\
+             read -r -p 'Press Enter to start Remote Control. ' _\n\
              claude remote-control\n\
              test -s {CREDENTIALS} && touch {READY} && echo 'Done. You can close this window.'\n",
             repo = self.repo_dir()
