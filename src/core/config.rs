@@ -133,6 +133,13 @@ pub struct Settings {
     pub memory: String,
 }
 
+/// A gateway URL without a trailing `/v1`: vendors document their URL
+/// with it, and the relay adds `/v1/...` itself.
+pub fn without_v1(url: &str) -> &str {
+    let url = url.trim_end_matches('/');
+    url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/')
+}
+
 impl Settings {
     pub fn of(config: &Config) -> Self {
         Settings {
@@ -154,7 +161,7 @@ impl Settings {
             }
         }
         Settings {
-            llm_base_url: self.llm_base_url.trim().to_string(),
+            llm_base_url: without_v1(self.llm_base_url.trim()).to_string(),
             llm_api_key: self.llm_api_key.trim().to_string(),
             egress_allow: allow,
             cpus: self.cpus,
@@ -285,6 +292,16 @@ pub fn write_default(home: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trailing_v1_is_dropped_from_the_gateway_url() {
+        assert_eq!(without_v1("https://router.requesty.ai/v1"), "https://router.requesty.ai");
+        assert_eq!(without_v1("https://router.requesty.ai/v1/"), "https://router.requesty.ai");
+        assert_eq!(without_v1("https://gw.example/api"), "https://gw.example/api");
+        assert_eq!(without_v1("https://gw.example/v10"), "https://gw.example/v10");
+        let saved = Settings { llm_base_url: " https://router.requesty.ai/v1 ".into(), ..Settings::of(&parse(DEFAULT_CONFIG).unwrap()) }.normalized();
+        assert_eq!(saved.llm_base_url, "https://router.requesty.ai");
+    }
 
     #[test]
     fn default_config_parses() {

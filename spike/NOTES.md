@@ -15,6 +15,7 @@ Environment: macOS 27.0.1 (26A434), arm64, Apple `container` 1.7.1 (commit a15b4
 | 7 | Clone from read-only `.git` mount; fetch via `container exec ... git upload-pack` | `07-clone-and-fetch.sh` | **pass** (2026-11-12) |
 | 8 | Non-root user reads the `.git` mount and writes the volumes | `08-uid-mapping.sh` | **pass**, with the volume ownership fix (2026-11-12) |
 | 9 | pf rule: box reaches only the relay on the host (added after item 1) | `09-pf-host-isolation.sh` | **pass** (2026-11-12, run by the owner, needs sudo) |
+| 10 | Claude Code with the subscription in a box, through Remote Control (added 2026-12-06) | `10-claude-code.sh` | not run yet |
 
 All nine items pass.
 
@@ -224,6 +225,14 @@ Costs of the pf approach:
 - Needs root at `up` and at `down`/`reset` (a sudo prompt, or a small privileged helper later). This is new friction against the "nothing to type" goal.
 - The stock `/etc/pf.conf` only evaluates anchors under `com.apple/*`. The spike loads into `com.apple/sandcastle-spike` to avoid editing `/etc/pf.conf`. That is squatting in Apple's namespace; the clean alternative is one added `anchor "sandcastle/*"` line in `/etc/pf.conf`, which macOS updates may overwrite.
 - The rule can only be loaded once the box interface exists, the same ordering problem as the relay bind. Until it is loaded, the box can reach host services, so the box should start with an entrypoint that waits, or the rule goes by subnet and is loaded before the box starts (possible only if rule set A is enough for IPv4 and IPv6 is handled another way).
+
+## Item 10: Claude Code with the subscription (not run yet)
+
+Idea from 2026-12-06: a second kind of box that runs Claude Code instead of OpenCode, logged in with the owner's Claude subscription and driven from claude.ai or the Claude app through Remote Control (variant 1). Accepted for the test: the login token lives in the box's home volume, and Anthropic's domains are on the box's allowlist.
+
+Run: `brew install tinyproxy`, then `spike/10-claude-code.sh` (optional `SPIKE_CLAUDE_CODE_VERSION=<x.y.z>`). Two steps are interactive: the login, and Remote Control from the phone or browser. No sudo. The home volume, with the token, is deleted at the end unless `KEEP_VOLUME=1`.
+
+It answers: (a) runs under the hardening, (b) which hosts it asks for (allowed and refused, from the proxy log), (c) login through the proxy without DNS, (d) `claude -p` after login and after a restart, (e) Remote Control works end to end. Send `.state/10-claude-code.log` back after the run.
 
 ## How to run the rest
 
