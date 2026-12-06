@@ -197,7 +197,10 @@ impl Inner {
         let job = self.image_job();
         if let Some(step) = list.iter_mut().find(|requirement| requirement.id == "image") {
             match job {
-                ImageJob::Running => {
+                // Only while the image is not known to be there: the job
+                // also runs at every start, just to start Apple container,
+                // and must not bring up the setup list for a built image.
+                ImageJob::Running if !step.met => {
                     step.met = false;
                     step.detail = "Starting Apple container and building the image if needed. The first build \
                         downloads a few hundred MB and takes a few minutes; do the other steps meanwhile."
@@ -212,7 +215,7 @@ impl Inner {
                     );
                     step.fixes = vec![Fix::Run(Action::BuildImage)];
                 }
-                ImageJob::NotStarted | ImageJob::Finished => {}
+                ImageJob::Running | ImageJob::NotStarted | ImageJob::Finished => {}
             }
         }
         list
