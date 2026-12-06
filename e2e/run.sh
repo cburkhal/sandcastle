@@ -27,8 +27,21 @@ expect_text() { if printf '%s' "$3" | grep -qF -- "$2"; then pass "$1"; else fai
 expect_no_text() { if printf '%s' "$3" | grep -qF -- "$2"; then fail "$1"; else pass "$1"; fi; }
 
 step "Build"
-(cd "$ROOT" && cargo build --release --quiet) || { echo "build failed"; exit 1; }
-BIN="$ROOT/target/release/sandcastle"
+# SANDCASTLE_BIN checks a binary that is already built, such as the CLI in an
+# installed app: no Rust needed. Otherwise the checkout is built with cargo.
+APP_CLI="/Applications/sandcastle.app/Contents/MacOS/sandcastle"
+if [ -n "${SANDCASTLE_BIN:-}" ]; then
+  BIN="$SANDCASTLE_BIN"
+elif command -v cargo >/dev/null; then
+  (cd "$ROOT" && cargo build --release --quiet) || { echo "build failed"; exit 1; }
+  BIN="$ROOT/target/release/sandcastle"
+elif [ -x "$APP_CLI" ]; then
+  BIN="$APP_CLI"
+  note "cargo not found: checking the CLI of the installed app"
+else
+  echo "cargo not found and no app installed; set SANDCASTLE_BIN to a sandcastle binary"; exit 1
+fi
+note "checking $("$BIN" --version) at $BIN"
 
 WORK="$(mktemp -d)"
 REAL_HOME="$HOME"

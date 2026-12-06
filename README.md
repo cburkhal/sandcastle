@@ -273,6 +273,8 @@ e2e/run.sh              # no root, no prompts
 e2e/run.sh --firewall   # also checks the pf rules; asks for sudo once
 ```
 
+It builds the checkout with `cargo`. Without Rust it checks the CLI of the installed app (`/Applications/sandcastle.app`), or any binary given as `SANDCASTLE_BIN=/path/to/sandcastle e2e/run.sh`; the script still needs this checkout for its fake gateway.
+
 It builds the binary, starts a box for a throwaway repo and checks from outside what the design promises: the UI login and its Host and Origin checks, the hardened box, the clone without untracked files, the egress allowlist, the key swap in the LLM relay, `fetch` and push, a plain folder and a folder of repositories, and that stop and `reset` leave nothing behind. It runs with its own home folder, a local fake gateway and a key from an environment variable, so your config, boxes and vault are not touched. It needs the box image (`sandcastle init`) and internet access for the npm check. Run it after every update of `container` or OpenCode.
 
 ## Running the spike
