@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+      <linearGradient id="c-sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f63b4"></stop><stop offset="1" stop-color="#1a4386"></stop></linearGradient>
+      <linearGradient id="c-glass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.30"></stop><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.08"></stop><stop offset="1" stop-color="#ffffff" stop-opacity="0.16"></stop></linearGradient>
+      <clipPath id="c-shape"><rect x="100" y="100" width="824" height="824" rx="185"></rect></clipPath>
+      <filter id="c-shadow" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.28"></feDropShadow></filter>
+    </defs>
+    <g filter="url(#c-shadow)"><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#c-sea)"></rect></g>
+    <g clip-path="url(#c-shape)">
+      <path d="M100 712 Q512 664 924 712 V924 H100 Z" fill="#e2bd78"></path>
+      <path d="M100 742 Q512 700 924 742" fill="none" stroke="#cfa45c" stroke-width="6" opacity="0.6"></path>
+    </g>
+    <rect x="236" y="270" width="552" height="494" rx="44" fill="url(#c-glass)" stroke="#ffffff" stroke-opacity="0.7" stroke-width="8"></rect>
+    <path d="M276 300 L420 300 L300 520 L276 520 Z" fill="#ffffff" opacity="0.10"></path>
+    <rect x="334" y="440" width="96" height="290" fill="#f2d49b"></rect>
+    <rect x="594" y="440" width="96" height="290" fill="#d9b06a"></rect>
+    <rect x="430" y="520" width="164" height="210" fill="#ecc988"></rect>
+    <path d="M334 440 V412 H358 V428 H372 V412 H392 V428 H406 V412 H430 V440 Z" fill="#f2d49b"></path>
+    <path d="M594 440 V412 H618 V428 H632 V412 H652 V428 H666 V412 H690 V440 Z" fill="#d9b06a"></path>
+    <path d="M430 520 V498 H456 V510 H474 V498 H500 V510 H524 V498 H550 V510 H568 V498 H594 V520 Z" fill="#ecc988"></path>
+    <path d="M334 520 H430 M334 610 H430 M594 520 H690 M594 610 H690" stroke="#c99a52" stroke-width="6" opacity="0.55"></path>
+    <path d="M482 730 V668 A30 30 0 0 1 542 668 V730 Z" fill="#7a5426"></path>
+    <path d="M652 412 V318" stroke="#5c3d17" stroke-width="8" stroke-linecap="round"></path>
+    <path d="M656 320 L722 342 L656 364 Z" fill="#e8553f"></path>
+  </svg>
