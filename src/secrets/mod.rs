@@ -53,6 +53,16 @@ impl<'a> Resolver<'a> {
         Resolver { store, unlocked: false }
     }
 
+    /// Unlock the store now, so a wrong master password fails here and not
+    /// as one unreadable secret among others.
+    pub fn unlock(&mut self, what: &str) -> Result<()> {
+        if !self.unlocked {
+            self.store.unlock(&format!("read {what}"))?;
+            self.unlocked = true;
+        }
+        Ok(())
+    }
+
     /// A value that must not be written into the config itself.
     pub fn secret(&mut self, value: &str, what: &str) -> Result<Secret> {
         match self.reference(value, what)? {

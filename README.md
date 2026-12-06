@@ -131,10 +131,12 @@ cargo build --release
 Edit `~/.config/sandcastle/config.toml`:
 
 ```toml
-[llm]
+[vendors.work]
 base_url = "https://<litellm-host>"
 api_key  = "bitwarden://<item name or id>/password"
 ```
+
+Each `[vendors.<name>]` is one OpenAI-compatible gateway (LiteLLM, Requesty, ...). Add several if you like; each box uses one. With more than one, choose it once with `sandcastle up --vendor <name>`; the box remembers it. A config with the older single `[llm]` section still works and counts as the vendor `default`.
 
 Then, in any Git repository (use the full path to the binary, or put it on your `PATH`):
 
@@ -167,7 +169,9 @@ packaging/bundle.sh                       # build sandcastle.app with the CLI in
 ```
 
 - Until everything is in place, the app shows a setup list instead of the unlock form: Apple `container` and the Bitwarden CLI installed, the CLI logged in, the config file, the firewall line in `/etc/pf.conf`, the box image, and the LLM gateway. Each step says what was found and how to fix it. For Apple `container`, Download and install fetches Apple's signed installer for the tested version (the link and its SHA-256 are shown, so you can check them), verifies the checksum and opens macOS Installer. Other tools come as a command with Copy and Copy and open Terminal. Logging the Bitwarden CLI in happens in the app: pick bitwarden.com, bitwarden.eu or a self-hosted server, then email and master password, and a two-step code if asked. Bitwarden's new-device verification code can only be typed into `bw` in a terminal: run `bw login` there (the app has already set the server) and click Check again. The rest of `init` happens in the app: the box image builds by itself in the background once Apple `container` is installed (no password needed), and a missing firewall line is added when you unlock, under the same Touch ID or password prompt. The default config (no secrets) is written when there is none. So the app needs no terminal apart from installing `bw`, and `bw login` when Bitwarden asks for a new-device code.
-- Settings (the gear button): the LLM gateway URL and key reference, the hosts boxes may reach, and CPU and memory per box. Saving changes only those values in `~/.config/sandcastle/config.toml`; comments and other lines stay. The key must be a reference such as `bitwarden://<item>/password`, never the key itself. A newly added host is flagged before you save: every box can send data to it. Changes apply to boxes started after saving; a new gateway or key at the next unlock.
+- Settings (the gear button): the vendors (each a gateway URL and a key reference; add, edit, remove), the hosts boxes may reach, and CPU and memory per box. Saving changes only those values in `~/.config/sandcastle/config.toml`; comments and other lines stay. The key must be a reference such as `bitwarden://<item>/password`, never the key itself. A newly added host is flagged before you save: every box can send data to it. Changes apply to boxes started after saving; a new or changed vendor at the next unlock, or after Retry.
+- Each box has its own vendor and its own extra hosts, in its detail pane. A new box asks for its vendor when there are several. The vendor can be changed while the box is stopped; extra hosts add to the list in Settings, only for that box, from its next start.
+- Unlocking reads every vendor's key. If one fails, the window lists it with the reason: Continue works without it (boxes that use it cannot start), Retry reads the vendors and keys again after you fix the reference. Retry asks for the master password again.
 - Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain).
 - `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
 - The chat opens in your default browser, as with the CLI.

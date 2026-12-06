@@ -89,11 +89,14 @@ fn own(config: &Result<Config>, config_path: &Path, anchor: Option<bool>, image:
 
     const LLM: &str = "LLM gateway";
     list.push(match config {
-        Ok(Config { llm: Some(llm), .. }) => Requirement::met("llm", LLM, format!("Gateway: {}", llm.base_url)),
+        Ok(config) if !config.vendors().is_empty() => {
+            let names: Vec<String> = config.vendors().into_keys().collect();
+            Requirement::met("llm", LLM, format!("Vendors: {}", names.join(", ")))
+        }
         Ok(_) => Requirement::missing(
             "llm",
             LLM,
-            "The gateway the agent's model requests go to, and a reference to its key in your vault.",
+            "At least one vendor: a gateway the agent's model requests go to, and a reference to its key in your vault.",
             vec![Fix::Settings],
         ),
         Err(_) => Requirement::missing("llm", LLM, "Fix the config file first.", Vec::new()),

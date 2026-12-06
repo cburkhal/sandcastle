@@ -192,3 +192,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 #steps li.done .mark { background: var(--muted); }
 #steps li.current { border-color: var(--accent); background: var(--panel); color: var(--text); }
 #steps li.current .mark { border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite; }
+
+/* Vendors in the settings form, and the box's own settings. */
+#vendors { display: flex; flex-direction: column; gap: 12px; }
+#vendors .vendor { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+#vendors .vendor .head { display: flex; flex-direction: row; align-items: flex-end; gap: 12px; }
+#vendors .vendor .head > div { flex: 1; }
+#vendors input, #box-hosts { width: 100%; }
+#add-vendor { align-self: flex-start; }
+#new-box { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
+#new-box .segments, #new-box .actions { display: flex; flex-direction: row; align-self: flex-start; }
+#new-box .actions { gap: 8px; }
+#retry-password-row { display: flex; flex-direction: column; gap: 6px; max-width: 360px; }
+#retry-password-row[hidden] { display: none; }
+#vendor-failures { display: flex; flex-direction: column; gap: 12px; }
+#vendor-failures ul { padding-left: 18px; overflow-wrap: anywhere; }
+#vendor-failures[hidden], #new-box[hidden] { display: none; }

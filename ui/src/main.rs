@@ -250,6 +250,16 @@ struct BoxView {
     push_mode: &'static str,
     /// Branches the agent asked to publish and the owner has not decided on.
     requests: Vec<push::Request>,
+    /// The vendor the box uses; `None` for a box from before vendors.
+    vendor: Option<String>,
+    /// Hosts on top of the config's allowlist, for this box only.
+    extra_hosts: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct VendorFailure {
+    name: String,
+    error: String,
 }
 
 #[derive(Serialize)]
@@ -263,6 +273,10 @@ struct Status {
     requirements: Vec<Requirement>,
     /// Things that happened without a click since the last call.
     notices: Vec<String>,
+    /// The configured vendors, for choosing one per box.
+    vendors: Vec<String>,
+    /// While unlocked: vendors whose key could not be read at unlock.
+    vendor_failures: Vec<VendorFailure>,
 }
 
 #[tauri::command]
@@ -324,12 +338,29 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             push_mode: record.push.name(),
             // A broken request file must not hide the box.
             requests: push::pending(&inner.home, &record.name).unwrap_or_default(),
+            vendor: record.vendor,
+            extra_hosts: record.extra_hosts,
             name: record.name,
             repo: record.repo.display().to_string(),
         })
         .collect();
     let notices = inner.notices.lock().map(|mut notices| std::mem::take(&mut *notices)).unwrap_or_default();
-    Ok(Status { version: env!("CARGO_PKG_VERSION"), unlocked, firewall: inner.firewall, needs_password, boxes: views, requirements, notices })
+    let vendors = config::load(&inner.home).map(|config| config.vendors().into_keys().collect()).unwrap_or_default();
+    let vendor_failures = session
+        .as_ref()
+        .map(|session| session.failed_vendors().into_iter().map(|(name, error)| VendorFailure { name, error }).collect())
+        .unwrap_or_default();
+    Ok(Status {
+        version: env!("CARGO_PKG_VERSION"),
+        unlocked,
+        firewall: inner.firewall,
+        needs_password,
+        boxes: views,
+        requirements,
+        notices,
+        vendors,
+        vendor_failures,
+    })
 }
 
 /// Run the setup check now instead of reusing the last one.
@@ -550,12 +581,13 @@ async fn current_session(inner: &Inner) -> Result<Arc<Session>, String> {
     inner.session.lock().await.clone().ok_or_else(|| "sandcastle is locked; unlock it first".to_string())
 }
 
-/// Start the box for the repo that contains `path`.
+/// Start the box for the repo that contains `path`. `vendor` is chosen for
+/// a new box and remembered; later starts leave it out.
 #[tauri::command]
-async fn start_box(inner: Shared<'_>, path: String) -> Result<(), String> {
+async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>) -> Result<(), String> {
     let session = current_session(&inner).await?;
     let cx = inner.cx();
-    let plan = up::plan(&cx, Path::new(&path)).map_err(text)?;
+    let plan = up::plan(&cx, Path::new(&path), vendor.as_deref()).map_err(text)?;
     let running = up::start(&cx, &session, plan).await.map_err(text)?;
     // A new run of the box starts with a clean slate of refused pushes.
     if let Ok(mut told) = inner.told_refused.lock() {
@@ -631,6 +663,51 @@ async fn approve_push(inner: Shared<'_>, name: String, branch: String) -> Result
     Ok(format!("Published {branch} as {} on {}.\n{}", published.branch, published.remote, published.output).trim().to_string())
 }
 
+/// Change the vendor of a stopped box; it applies at its next start.
+#[tauri::command]
+async fn set_box_vendor(inner: Shared<'_>, name: String, vendor: String) -> Result<(), String> {
+    if inner.boxes.lock().await.contains_key(&name) {
+        return Err("stop the box first; the vendor applies when it starts".into());
+    }
+    let vendors: Vec<String> = config::load(&inner.home).map_err(text)?.vendors().into_keys().collect();
+    let vendor = up::choose_vendor(&vendors, Some(&vendor), None).map_err(text)?;
+    state::update(&inner.home, &name, |record| record.vendor = Some(vendor)).map_err(text)
+}
+
+/// Set the hosts this box may reach on top of the config's allowlist. They
+/// apply at the box's next start.
+#[tauri::command]
+fn set_box_hosts(inner: Shared<'_>, name: String, hosts: Vec<String>) -> Result<(), String> {
+    let mut clean: Vec<String> = Vec::new();
+    for host in hosts.iter().map(|host| host.trim().to_ascii_lowercase()).filter(|host| !host.is_empty()) {
+        if !config::is_host_name(&host) {
+            return Err(format!("\"{host}\" is not an exact host name such as pypi.org (no scheme, port, path or wildcard)."));
+        }
+        if !clean.contains(&host) {
+            clean.push(host);
+        }
+    }
+    state::update(&inner.home, &name, |record| record.extra_hosts = clean).map_err(text)
+}
+
+/// Read the vendors and their keys again, after a key failed at unlock or
+/// the settings changed. Asks for the master password again.
+#[tauri::command]
+async fn retry_vendors(inner: Shared<'_>, password: Option<String>) -> Result<(), String> {
+    let session = current_session(&inner).await?;
+    let worker = Arc::clone(&inner);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = match password {
+            Some(password) if !password.is_empty() => Bitwarden::with_password(Secret::new(password)),
+            _ => Bitwarden::new(),
+        };
+        session.reload_vendors(&worker.cx(), &mut store)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(text)
+}
+
 /// Drop the agent's request without publishing.
 #[tauri::command]
 async fn deny_push(inner: Shared<'_>, name: String, branch: String) -> Result<(), String> {
@@ -699,7 +776,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {

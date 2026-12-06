@@ -1,5 +1,6 @@
 //! `~/.config/sandcastle/config.toml`: secret *references* only, never values.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,13 +20,14 @@ kind = "apple-container"
 [secrets]
 kind = "bitwarden"
 
-# The OpenAI-compatible gateway the agent's model requests go to. Fill this in.
+# The OpenAI-compatible gateways ("vendors") the agent's model requests go to.
+# Each box uses one of them. Add at least one, here or in the app's settings.
 # api_key must be a reference, never the key itself:
-#   bitwarden://<item name or id>/password   read from Bitwarden at `sandcastle up`
+#   bitwarden://<item name or id>/password   read from Bitwarden at unlock
 #   env://NAME                               read from an environment variable
 # base_url may be written out or be a reference too, for example
 #   bitwarden://<item>/uri   (the item's website field)
-# [llm]
+# [vendors.work]
 # base_url = "https://<litellm-host>"
 # api_key  = "bitwarden://<item>/password"
 
@@ -46,14 +48,21 @@ pub struct Config {
     pub runtime: Kind,
     #[serde(default = "default_secrets")]
     pub secrets: Kind,
+    /// The single gateway of configs from before vendors; read as the vendor
+    /// "default". Saving the settings moves it to `[vendors.default]`.
     pub llm: Option<Llm>,
+    #[serde(default)]
+    pub vendors: BTreeMap<String, Llm>,
     #[serde(default)]
     pub egress: Egress,
     #[serde(default)]
     pub limits: Limits,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+/// The name configs from before vendors give their single gateway.
+pub const DEFAULT_VENDOR: &str = "default";
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Llm {
     pub base_url: String,
@@ -111,7 +120,29 @@ pub fn parse(text: &str) -> Result<Config> {
     if config.secrets.kind != "bitwarden" {
         bail!("unknown secrets kind \"{}\" (supported: \"bitwarden\")", config.secrets.kind);
     }
+    if config.llm.is_some() && !config.vendors.is_empty() {
+        bail!("[llm] and [vendors] together: move [llm] to [vendors.{DEFAULT_VENDOR}]");
+    }
+    if let Some(name) = config.vendors.keys().find(|name| !is_vendor_name(name)) {
+        bail!("vendor name \"{name}\": use lower-case letters, digits and hyphens, up to 32");
+    }
     Ok(config)
+}
+
+impl Config {
+    /// Every gateway by name; the old `[llm]` counts as "default".
+    pub fn vendors(&self) -> BTreeMap<String, Llm> {
+        match &self.llm {
+            Some(llm) => BTreeMap::from([(DEFAULT_VENDOR.to_string(), llm.clone())]),
+            None => self.vendors.clone(),
+        }
+    }
+}
+
+pub fn is_vendor_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
 }
 
 pub fn load(home: &Path) -> Result<Config> {
@@ -125,12 +156,18 @@ pub fn load(home: &Path) -> Result<Config> {
 /// as it is, comments included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Both empty: no gateway configured.
-    pub llm_base_url: String,
-    pub llm_api_key: String,
+    /// In name order. Empty: no gateway configured.
+    pub vendors: Vec<VendorSettings>,
     pub egress_allow: Vec<String>,
     pub cpus: u32,
     pub memory: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorSettings {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
 }
 
 /// A gateway URL without a trailing `/v1`: vendors document their URL
@@ -143,8 +180,11 @@ pub fn without_v1(url: &str) -> &str {
 impl Settings {
     pub fn of(config: &Config) -> Self {
         Settings {
-            llm_base_url: config.llm.as_ref().map(|llm| llm.base_url.clone()).unwrap_or_default(),
-            llm_api_key: config.llm.as_ref().map(|llm| llm.api_key.clone()).unwrap_or_default(),
+            vendors: config
+                .vendors()
+                .into_iter()
+                .map(|(name, llm)| VendorSettings { name, base_url: llm.base_url, api_key: llm.api_key })
+                .collect(),
             egress_allow: config.egress.allow.clone(),
             cpus: config.limits.cpus,
             memory: config.limits.memory.clone(),
@@ -160,9 +200,18 @@ impl Settings {
                 allow.push(host);
             }
         }
+        let mut vendors: Vec<VendorSettings> = self
+            .vendors
+            .iter()
+            .map(|vendor| VendorSettings {
+                name: vendor.name.trim().to_ascii_lowercase(),
+                base_url: without_v1(vendor.base_url.trim()).to_string(),
+                api_key: vendor.api_key.trim().to_string(),
+            })
+            .collect();
+        vendors.sort_by(|a, b| a.name.cmp(&b.name));
         Settings {
-            llm_base_url: without_v1(self.llm_base_url.trim()).to_string(),
-            llm_api_key: self.llm_api_key.trim().to_string(),
+            vendors,
             egress_allow: allow,
             cpus: self.cpus,
             memory: self.memory.trim().to_string(),
@@ -174,25 +223,28 @@ impl Settings {
     fn problems(&self, secrets_kind: &str) -> Vec<String> {
         let mut problems = Vec::new();
         let reference = |value: &str| value.starts_with(&format!("{secrets_kind}://")) || value.starts_with("env://");
-        match (self.llm_base_url.is_empty(), self.llm_api_key.is_empty()) {
-            (true, true) => {}
-            (false, true) => problems.push("The gateway needs a key reference.".to_string()),
-            (true, false) => problems.push("The key reference needs a gateway URL.".to_string()),
-            (false, false) => {
-                let url = &self.llm_base_url;
-                let local = ["http://127.0.0.1", "http://localhost"]
-                    .iter()
-                    .any(|prefix| url.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
-                if !(url.starts_with("https://") || local || reference(url)) {
-                    problems.push(format!(
-                        "The gateway URL must start with https:// (http:// only for 127.0.0.1), or be a reference such as {secrets_kind}://<item>/uri."
-                    ));
-                }
-                if !reference(&self.llm_api_key) {
-                    problems.push(format!(
-                        "The key must be a reference such as {secrets_kind}://<item name>/password, never the key itself."
-                    ));
-                }
+        for (index, vendor) in self.vendors.iter().enumerate() {
+            let name = &vendor.name;
+            if !is_vendor_name(name) {
+                problems.push(format!(
+                    "Vendor name \"{name}\": use lower-case letters, digits and hyphens, up to 32, for example work or requesty."
+                ));
+            } else if self.vendors[..index].iter().any(|other| &other.name == name) {
+                problems.push(format!("The vendor name \"{name}\" is used twice."));
+            }
+            let url = &vendor.base_url;
+            let local = ["http://127.0.0.1", "http://localhost"]
+                .iter()
+                .any(|prefix| url.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+            if !(url.starts_with("https://") || local || reference(url)) {
+                problems.push(format!(
+                    "Vendor \"{name}\": the gateway URL must start with https:// (http:// only for 127.0.0.1), or be a reference such as {secrets_kind}://<item>/uri."
+                ));
+            }
+            if !reference(&vendor.api_key) {
+                problems.push(format!(
+                    "Vendor \"{name}\": the key must be a reference such as {secrets_kind}://<item name>/password, never the key itself."
+                ));
             }
         }
         for host in &self.egress_allow {
@@ -212,7 +264,7 @@ impl Settings {
 }
 
 /// A DNS name with at least two labels: letters, digits and inner hyphens.
-fn is_host_name(host: &str) -> bool {
+pub fn is_host_name(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
     labels.len() >= 2
         && host.len() <= 253
@@ -259,12 +311,21 @@ fn edit_settings(text: &str, old: &Settings, new: &Settings) -> Result<String> {
             doc.insert(name, Item::Table(Table::new()));
         }
     };
-    if new.llm_base_url.is_empty() {
+    if new.vendors != old.vendors {
+        // Written whole; an old `[llm]` becomes a vendor on the way.
         doc.remove("llm");
-    } else if (&new.llm_base_url, &new.llm_api_key) != (&old.llm_base_url, &old.llm_api_key) {
-        table(&mut doc, "llm");
-        doc["llm"]["base_url"] = value(new.llm_base_url.as_str());
-        doc["llm"]["api_key"] = value(new.llm_api_key.as_str());
+        doc.remove("vendors");
+        if !new.vendors.is_empty() {
+            let mut vendors = Table::new();
+            vendors.set_implicit(true);
+            for vendor in &new.vendors {
+                let mut entry = Table::new();
+                entry["base_url"] = value(vendor.base_url.as_str());
+                entry["api_key"] = value(vendor.api_key.as_str());
+                vendors.insert(&vendor.name, Item::Table(entry));
+            }
+            doc.insert("vendors", Item::Table(vendors));
+        }
     }
     if new.egress_allow != old.egress_allow {
         table(&mut doc, "egress");
@@ -299,8 +360,8 @@ mod tests {
         assert_eq!(without_v1("https://router.requesty.ai/v1/"), "https://router.requesty.ai");
         assert_eq!(without_v1("https://gw.example/api"), "https://gw.example/api");
         assert_eq!(without_v1("https://gw.example/v10"), "https://gw.example/v10");
-        let saved = Settings { llm_base_url: " https://router.requesty.ai/v1 ".into(), ..Settings::of(&parse(DEFAULT_CONFIG).unwrap()) }.normalized();
-        assert_eq!(saved.llm_base_url, "https://router.requesty.ai");
+        let saved = settings(" https://router.requesty.ai/v1 ", "env://KEY").normalized();
+        assert_eq!(saved.vendors[0].base_url, "https://router.requesty.ai");
     }
 
     #[test]
@@ -332,8 +393,40 @@ mod tests {
         assert_eq!(config.limits.cpus, 4);
     }
 
+    /// One vendor "work", or none when both are empty.
     fn settings(url: &str, key: &str) -> Settings {
-        Settings { llm_base_url: url.into(), llm_api_key: key.into(), ..Settings::of(&parse(DEFAULT_CONFIG).unwrap()) }
+        let vendors = if url.is_empty() && key.is_empty() {
+            Vec::new()
+        } else {
+            vec![VendorSettings { name: "work".into(), base_url: url.into(), api_key: key.into() }]
+        };
+        Settings { vendors, ..Settings::of(&parse(DEFAULT_CONFIG).unwrap()) }
+    }
+
+    const BASE: &str = "[agent]\nkind = \"opencode\"\n[runtime]\nkind = \"apple-container\"\n";
+
+    #[test]
+    fn an_old_llm_section_is_the_vendor_default_until_saved() {
+        let old = format!("{BASE}[llm]\nbase_url = \"https://gw.example\"\napi_key = \"env://KEY\"\n");
+        let config = parse(&old).unwrap();
+        assert_eq!(config.vendors().keys().collect::<Vec<_>>(), ["default"]);
+
+        let mut new = Settings::of(&config);
+        new.vendors.push(VendorSettings { name: "requesty".into(), base_url: "https://router.requesty.ai/v1".into(), api_key: "bitwarden://r/password".into() });
+        let text = edit_settings(&old, &Settings::of(&config), &new.normalized()).unwrap();
+        let saved = parse(&text).unwrap();
+        assert!(saved.llm.is_none(), "{text}");
+        assert_eq!(saved.vendors().keys().collect::<Vec<_>>(), ["default", "requesty"]);
+        assert_eq!(saved.vendors()["requesty"].base_url, "https://router.requesty.ai");
+    }
+
+    #[test]
+    fn llm_and_vendors_together_or_bad_names_are_refused() {
+        assert!(parse(&format!("{BASE}[llm]\nbase_url = \"https://a\"\napi_key = \"env://K\"\n[vendors.b]\nbase_url = \"https://b\"\napi_key = \"env://K\"\n")).is_err());
+        assert!(parse(&format!("{BASE}[vendors.Work]\nbase_url = \"https://b\"\napi_key = \"env://K\"\n")).is_err());
+        let mut twice = settings("https://a.example", "env://K");
+        twice.vendors.push(twice.vendors[0].clone());
+        assert!(twice.normalized().problems("bitwarden").join(" ").contains("used twice"));
     }
 
     #[test]
@@ -349,12 +442,12 @@ mod tests {
         assert!(text.contains("# Limits for each box."), "{text}");
         assert!(text.contains("memory = \"4G\""), "unchanged lines keep their form: {text}");
         let config = load(&home).unwrap();
-        assert_eq!(config.llm.as_ref().unwrap().api_key, "bitwarden://gateway/password");
+        assert_eq!(config.vendors()["work"].api_key, "bitwarden://gateway/password");
         assert_eq!(config.egress.allow.last().unwrap(), "example.org");
 
         // Clearing the gateway removes the section again.
         save_settings(&home, &settings("", "")).unwrap();
-        assert_eq!(load(&home).unwrap().llm, None);
+        assert!(load(&home).unwrap().vendors().is_empty());
         fs::remove_dir_all(&home).unwrap();
     }
 

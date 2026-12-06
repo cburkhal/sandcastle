@@ -163,6 +163,10 @@ function render() {
     ? (current.unlocked ? "Firewall helper active" : "")
     : "WARNING: started with --no-firewall. Boxes can reach other services on this Mac.";
   const settingsOpen = view === "settings";
+  // Settings or the new-box form take the place of the rest.
+  const elsewhere = view !== null;
+  $("new-box").hidden = view !== "new-box";
+  renderVendorFailures(working);
   $("settings").hidden = !settingsOpen;
   $("open-settings").setAttribute("aria-pressed", String(settingsOpen));
   $("open-settings").disabled = working;
@@ -175,13 +179,13 @@ function render() {
   // Locked: either what must be set up first, or the unlock form. The form
   // stays visible while unlocking, so it is clear that something happens.
   const blocked = !current.unlocked && current.requirements.some((r) => !r.met);
-  $("setup").hidden = !blocked || settingsOpen;
+  $("setup").hidden = !blocked || elsewhere;
   const requirements = JSON.stringify(current.requirements);
   if (requirements !== drawnRequirements) {
     $("requirements").replaceChildren(...current.requirements.map(requirementItem));
     drawnRequirements = requirements;
   }
-  $("unlock").hidden = current.unlocked || blocked || settingsOpen;
+  $("unlock").hidden = current.unlocked || blocked || elsewhere;
   $("password-row").hidden = !current.needs_password;
   $("sudo-hint").hidden = !current.firewall || unlocking;
   $("password").disabled = working;
@@ -194,9 +198,9 @@ function render() {
     $(`step-${number}`).className = number < unlockStep ? "done" : number === unlockStep ? "current" : "";
   }
 
-  const showDetail = current.unlocked && box !== null && !settingsOpen;
+  const showDetail = current.unlocked && box !== null && !elsewhere;
   $("detail").hidden = !showDetail;
-  $("empty").hidden = !(current.unlocked && box === null) || working || settingsOpen;
+  $("empty").hidden = !(current.unlocked && box === null) || working || elsewhere;
   if (showDetail) {
     $("box-name").textContent = folderName(box.repo);
     $("box-repo").textContent = box.repo;
@@ -205,6 +209,7 @@ function render() {
       : mine && busy.kind === "stop" ? "Stopping…"
       : box.running ? "Running" : "Stopped. Start it in the list on the left to chat or fetch.";
     renderPublishing(box, working);
+    renderBoxSettings(box, working);
     if (confirming !== box.name) confirming = null;
     $("delete-rest").hidden = confirming !== null;
     $("danger").classList.toggle("confirming", confirming !== null);
@@ -478,16 +483,72 @@ async function openSettings() {
     showError("Could not read the settings", error);
     return;
   }
-  $("llm-url").value = savedSettings.llm_base_url;
-  $("llm-key").value = savedSettings.llm_api_key;
+  $("vendors").replaceChildren(...savedSettings.vendors.map(vendorRow));
+  if (savedSettings.vendors.length === 0) $("vendors").append(vendorRow({ name: "", base_url: "", api_key: "" }));
   $("egress").value = savedSettings.egress_allow.join("\n");
   $("cpus").value = String(savedSettings.cpus);
   $("memory").value = savedSettings.memory;
   showNewHosts();
   view = "settings";
   render();
-  $("llm-url").focus();
+  $("vendors").querySelector("input").focus();
 }
+
+// One vendor in the settings form: name, gateway URL, key reference.
+let vendorRows = 0;
+function vendorRow(vendor) {
+  const row = document.createElement("div");
+  row.className = "vendor";
+  const number = ++vendorRows;
+  const field = (label, key, placeholder, hint) => {
+    const wrap = document.createElement("div");
+    const id = `vendor-${number}-${key}`;
+    const name = document.createElement("label");
+    name.htmlFor = id;
+    name.textContent = label;
+    const input = document.createElement("input");
+    input.id = id;
+    input.dataset.key = key;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = placeholder;
+    input.value = vendor[key];
+    wrap.append(name, input);
+    if (hint) {
+      const text = document.createElement("p");
+      text.className = "hint";
+      text.textContent = hint;
+      wrap.append(text);
+    }
+    return wrap;
+  };
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "Remove";
+  remove.addEventListener("click", () => {
+    row.remove();
+    $("add-vendor").focus();
+  });
+  const head = document.createElement("div");
+  head.className = "head";
+  head.append(field("Name", "name", "work", null), remove);
+  row.append(
+    head,
+    field("Gateway URL", "base_url", "https://<litellm-host>", "Starts with https://, or a reference such as bitwarden://<item>/uri."),
+    field("Key reference", "api_key", "bitwarden://<item name>/password", null),
+  );
+  return row;
+}
+
+$("add-vendor").addEventListener("click", () => {
+  const row = vendorRow({ name: "", base_url: "", api_key: "" });
+  $("vendors").append(row);
+  row.querySelector("input").focus();
+});
+
+const formVendors = () => [...$("vendors").querySelectorAll(".vendor")]
+  .map((row) => Object.fromEntries([...row.querySelectorAll("input")].map((input) => [input.dataset.key, input.value])))
+  .filter((vendor) => vendor.name.trim() || vendor.base_url.trim() || vendor.api_key.trim());
 
 function closeSettings() {
   view = null;
@@ -501,8 +562,7 @@ $("egress").addEventListener("input", showNewHosts);
 $("settings").addEventListener("submit", async (event) => {
   event.preventDefault();
   const settings = {
-    llm_base_url: $("llm-url").value,
-    llm_api_key: $("llm-key").value,
+    vendors: formVendors(),
     egress_allow: hostLines($("egress").value),
     cpus: Math.max(0, Number.parseInt($("cpus").value, 10) || 0),
     memory: $("memory").value,
@@ -612,14 +672,149 @@ for (const button of document.querySelectorAll("#push-mode button")) {
   });
 }
 
-function startBox(path, name) {
+function startBox(path, name, vendor = null) {
   return run({
     busy: "Starting the box. The first start of a Git repository clones it; this can take a minute.",
     failed: `Could not start the box for ${folderName(path)}`,
     kind: "start",
     box: name,
-  }, () => invoke("start_box", { path }));
+  }, () => invoke("start_box", { path, vendor }));
 }
+
+// A new box with several vendors: which one, before it starts.
+let newBox = null;
+
+function segmentButtons(group, values, pressed, onPick) {
+  group.replaceChildren(...values.map((value) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = value;
+    button.setAttribute("aria-pressed", String(value === pressed));
+    button.addEventListener("click", () => onPick(value));
+    return button;
+  }));
+}
+
+function chooseNewBoxVendor(vendor) {
+  newBox.vendor = vendor;
+  segmentButtons($("new-box-vendors"), current.vendors, vendor, chooseNewBoxVendor);
+}
+
+function openNewBox(path) {
+  newBox = { path, vendor: null };
+  $("new-box-folder").textContent = path;
+  chooseNewBoxVendor(null);
+  view = "new-box";
+  render();
+  $("new-box-vendors").querySelector("button").focus();
+}
+
+function closeNewBox() {
+  newBox = null;
+  view = null;
+  render();
+}
+
+$("new-box-cancel").addEventListener("click", closeNewBox);
+$("new-box").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!newBox.vendor) {
+    showError("Choose a vendor", "Pick the vendor this box's model requests go to.");
+    return;
+  }
+  const { path, vendor } = newBox;
+  closeNewBox();
+  await startBox(path, null, vendor);
+});
+
+// The box's vendor and its own hosts, in the detail pane.
+let hostsShown = null;
+let hostsDirty = false;
+
+function renderBoxSettings(box, working) {
+  const effective = box.vendor || (current.vendors.length === 1 ? current.vendors[0] : null);
+  segmentButtons($("box-vendor"), current.vendors, effective, (vendor) => {
+    if (vendor === effective) return;
+    run({ busy: "Saving.", failed: "Could not change the vendor", kind: "vendor" },
+      () => invoke("set_box_vendor", { name: box.name, vendor }));
+  });
+  for (const button of $("box-vendor").querySelectorAll("button")) button.disabled = working || box.running;
+  const missing = box.vendor && !current.vendors.includes(box.vendor);
+  $("box-vendor-text").textContent = box.running ? "Stop the box to change its vendor."
+    : missing ? `Its vendor ${box.vendor} is no longer in Settings. Choose another one before starting.`
+    : effective ? "Applies when the box starts next."
+    : "Choose a vendor before starting the box.";
+
+  // Not overwritten while being edited; the list refreshes every few seconds.
+  const shown = `${box.name}\n${box.extra_hosts.join("\n")}`;
+  if (hostsShown === null || !hostsShown.startsWith(`${box.name}\n`)) hostsDirty = false;
+  if (shown !== hostsShown && !hostsDirty) {
+    $("box-hosts").value = box.extra_hosts.join("\n");
+    hostsShown = shown;
+    showNewBoxHosts();
+  }
+  $("box-hosts").disabled = working;
+  $("box-hosts-save").disabled = working;
+}
+
+function showNewBoxHosts() {
+  const box = current.boxes.find((b) => b.name === selected);
+  const saved = box ? box.extra_hosts : [];
+  const added = hostLines($("box-hosts").value).filter((host) => !saved.includes(host));
+  $("box-hosts-warning").hidden = added.length === 0;
+  $("box-hosts-warning").textContent = added.length === 0 ? ""
+    : `New: ${added.join(", ")}. This box can send data to these hosts, for example your code. Add only hosts you would trust with it.`;
+}
+
+$("box-hosts").addEventListener("input", () => { hostsDirty = true; showNewBoxHosts(); });
+$("box-hosts-save").addEventListener("click", async () => {
+  const name = selected;
+  const ok = await run({ busy: "Saving the hosts.", failed: "Could not save the hosts", kind: "hosts" },
+    () => invoke("set_box_hosts", { name, hosts: hostLines($("box-hosts").value) }));
+  if (ok) {
+    hostsDirty = false;
+    hostsShown = null;
+    render();
+  }
+});
+
+// Vendors whose key failed at unlock. Continue hides the list until it changes.
+let failuresDismissed = null;
+
+function renderVendorFailures(working) {
+  const failures = current.unlocked ? current.vendor_failures : [];
+  const key = JSON.stringify(failures);
+  const show = failures.length > 0 && failuresDismissed !== key && view === null;
+  $("vendor-failures").hidden = !show;
+  if (!show) return;
+  $("vendor-failure-list").replaceChildren(...failures.map((failure) => {
+    const item = document.createElement("li");
+    const name = document.createElement("strong");
+    name.textContent = failure.name;
+    item.append(name, `: ${failure.error}`);
+    return item;
+  }));
+  $("retry-password-row").hidden = !current.needs_password;
+  $("retry-password").disabled = working;
+  $("vendor-retry").disabled = working;
+  $("vendor-continue").disabled = working;
+}
+
+$("vendor-continue").addEventListener("click", () => {
+  failuresDismissed = JSON.stringify(current.vendor_failures);
+  render();
+});
+$("vendor-retry").addEventListener("click", async () => {
+  const field = $("retry-password");
+  const password = field.value;
+  if (current.needs_password && password === "") {
+    field.focus();
+    return;
+  }
+  field.value = "";
+  await run({ busy: "Reading the vendors and keys again.", failed: "Could not read the vendors again", kind: "retry" },
+    () => invoke("retry_vendors", { password }));
+});
 
 $("error-close").addEventListener("click", () => { $("error").hidden = true; });
 
@@ -647,7 +842,9 @@ $("add").addEventListener("click", async () => {
   } catch (error) {
     showError("Could not open the folder picker", error);
   }
-  if (path) startBox(path, null);
+  if (!path) return;
+  if (current.vendors.length > 1) openNewBox(path);
+  else startBox(path, null);
 });
 
 $("delete").addEventListener("click", () => { confirming = selected; render(); $("delete-no").focus(); });

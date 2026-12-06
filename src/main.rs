@@ -43,6 +43,10 @@ enum Command {
         /// other services on this Mac. For testing only.
         #[arg(long)]
         no_firewall: bool,
+        /// The vendor (LLM gateway from the config) this box uses; remembered
+        /// for later starts. Needed once when several vendors are configured.
+        #[arg(long)]
+        vendor: Option<String>,
     },
     /// Stop the box for a repo; its volumes are kept
     Down {
@@ -109,8 +113,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init { no_firewall } => lifecycle::init(&cx, !no_firewall),
         Command::Doctor => lifecycle::doctor(&cx),
-        Command::Up { path, no_browser, no_firewall } => {
-            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall })
+        Command::Up { path, no_browser, no_firewall, vendor } => {
+            up(&cx, &path, Options { open_browser: !no_browser, firewall: !no_firewall, vendor })
         }
         Command::Down { path } => lifecycle::down(&cx, &path),
         Command::Ls => lifecycle::list(&cx),

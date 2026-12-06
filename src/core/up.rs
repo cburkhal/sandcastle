@@ -22,7 +22,7 @@ use hyper::StatusCode;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use super::config::Config;
+use super::config::{self, Config};
 use super::git;
 use super::lifecycle::{self, App};
 use super::push::{self, Answer};
@@ -48,11 +48,15 @@ pub struct Options {
     pub open_browser: bool,
     /// Load pf rules for the box. Off only for testing without root.
     pub firewall: bool,
+    /// The vendor to use and remember; see [`plan`].
+    pub vendor: Option<String>,
 }
 
 /// What is known about a box before anything is created or asked.
 pub struct Plan {
     repo: PathBuf,
+    /// The vendor the box uses, checked against the config.
+    vendor: String,
     /// The host repo's `.git` directory; `None` for a folder that is not a repo.
     source: Option<PathBuf>,
     name: String,
@@ -60,11 +64,19 @@ pub struct Plan {
     image_digest: String,
 }
 
-/// Check everything that needs neither a password nor a box.
-pub fn plan(cx: &App, path: &Path) -> Result<Plan> {
+/// Check everything that needs neither a password nor a box. `vendor`
+/// picks the box's vendor and is remembered; without it the box keeps the
+/// one it had, or gets the only one there is.
+pub fn plan(cx: &App, path: &Path, vendor: Option<&str>) -> Result<Plan> {
     let repo = state::box_root(path)?;
     let source = if state::is_repo(&repo) { Some(git::source_dir(&repo)?) } else { None };
     let name = state::box_name(&repo);
+    let record = state::load(cx.home, &name)?;
+    let vendor = choose_vendor(
+        &config::load(cx.home)?.vendors().into_keys().collect::<Vec<_>>(),
+        vendor,
+        record.as_ref().and_then(|record| record.vendor.as_deref()),
+    )?;
     let image = cx.agent.image();
     let image_digest = cx
         .runtime
@@ -73,13 +85,46 @@ pub fn plan(cx: &App, path: &Path) -> Result<Plan> {
     if cx.runtime.inspect(&name)?.state == BoxState::Running {
         bail!("box {name} is already running; stop it with `sandcastle down`");
     }
-    Ok(Plan { repo, source, name, image_tag: image.tag, image_digest })
+    Ok(Plan { repo, vendor, source, name, image_tag: image.tag, image_digest })
+}
+
+/// The vendor for a box: the one asked for, else the box's own, else the
+/// only one there is.
+pub fn choose_vendor(vendors: &[String], asked: Option<&str>, kept: Option<&str>) -> Result<String> {
+    let known = |name: &str| vendors.iter().any(|vendor| vendor == name);
+    let list = vendors.join(", ");
+    match (asked, kept) {
+        (Some(name), _) if known(name) => Ok(name.to_string()),
+        (Some(name), _) => bail!("there is no vendor named {name} (configured: {list})"),
+        (None, Some(name)) if known(name) => Ok(name.to_string()),
+        (None, Some(name)) if vendors.len() != 1 => {
+            bail!("this box's vendor {name} is no longer configured; pick one of: {list}")
+        }
+        _ => match vendors {
+            [only] => Ok(only.clone()),
+            [] => bail!("no LLM gateway configured: add a vendor in the app's settings or in the config file"),
+            _ => bail!("several vendors are configured ({list}); choose one for this box"),
+        },
+    }
+}
+
+/// The hosts a box may reach: the config's list, then the box's own.
+pub fn allowed_hosts(global: &[String], extra: &[String]) -> Vec<String> {
+    let mut all = global.to_vec();
+    for host in extra {
+        if !all.contains(host) {
+            all.push(host.clone());
+        }
+    }
+    all
 }
 
 /// A box that is up, with its relay. Stop it with [`RunningBox::stop`].
 pub struct RunningBox {
     pub name: String,
     pub repo: PathBuf,
+    pub vendor: String,
+    pub allowed_hosts: Vec<String>,
     pub ui_port: u16,
     ui: Arc<UiGateway>,
     llm: Arc<LlmRelay>,
@@ -119,21 +164,23 @@ impl RunningBox {
 
 /// Start the box for `plan` in `session`. Prompts for nothing.
 pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<RunningBox> {
-    let Plan { repo, source, name, image_tag, image_digest } = plan;
+    let Plan { repo, vendor, source, name, image_tag, image_digest } = plan;
     let box_dir = state::box_dir(cx.home, &name);
     fs::create_dir_all(box_dir.join("config"))?;
     let log = Log::to_file(&box_dir.join("relay.log"), true)?;
     log.line(&format!("up: starting box {name}"));
 
-    let llm = Arc::new(LlmRelay::new(&session.llm_base_url, &session.llm_key, log.clone())?);
-    let models = llm.models().await?;
-    println!("LLM gateway reachable, {} models.", models.len());
+    let gateway_of_vendor = session.gateway(&vendor)?;
+    let llm = Arc::new(LlmRelay::new(&gateway_of_vendor.base_url, &gateway_of_vendor.key, log.clone())?);
+    let models = llm.models().await.map_err(|error| error.context(format!("vendor {vendor}")))?;
+    println!("LLM gateway of vendor {vendor} reachable, {} models.", models.len());
 
     // The chat's port: the one from the last start if it is still free, so
     // the browser sees the same site again. Fixed before the box starts.
     let last = state::load(cx.home, &name)?;
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
+    let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
     let ui_listener = match last_port {
         Some(port) => TcpListener::bind(("127.0.0.1", port)).await.ok(),
@@ -146,7 +193,16 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let ui_port = ui_listener.local_addr()?.port();
 
     // --- 2. Network and volumes. ---
-    let record = BoxRecord { name: name.clone(), repo, image_digest, ui_port: Some(ui_port), push: push_mode };
+    let record = BoxRecord {
+        name: name.clone(),
+        repo,
+        image_digest,
+        ui_port: Some(ui_port),
+        push: push_mode,
+        vendor: Some(vendor),
+        extra_hosts,
+    };
+    let allow = allowed_hosts(&session.config.egress.allow, &record.extra_hosts);
     state::save(cx.home, &record)?;
     // A stopped leftover from a crashed run would block the name.
     cx.runtime.remove(&name)?;
@@ -160,7 +216,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 
     // The read-only config mount: the agent's configuration with the
     // instructions every chat starts with, and the Git helper for `git push`.
-    let instructions = push::instructions(source.is_some(), &session.config.egress.allow);
+    let instructions = push::instructions(source.is_some(), &allow);
     for file in cx.agent.config(&format!("http://{gateway}:{LLM_PORT}/v1"), &models, &instructions) {
         fs::write(box_dir.join("config").join(file.name), file.content)?;
     }
@@ -177,13 +233,14 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 
     let mut tasks = Vec::new();
     let served = serve(
-        cx, session, &record, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, ui_port, &password,
+        cx, session, &record, &allow, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, ui_port, &password,
         source.is_some(), &mut tasks,
     )
     .await;
     match served {
         Ok((ui, agent_address)) => {
-            Ok(RunningBox { name, repo: record.repo, ui_port, ui, llm, log, tasks, agent_address, password })
+            let vendor = record.vendor.unwrap_or_default();
+            Ok(RunningBox { name, repo: record.repo, vendor, allowed_hosts: allow, ui_port, ui, llm, log, tasks, agent_address, password })
         }
         Err(error) => {
             for task in &tasks {
@@ -202,6 +259,7 @@ async fn serve(
     cx: &App<'_>,
     session: &Session,
     record: &BoxRecord,
+    allow: &[String],
     gateway: IpAddr,
     subnet: &str,
     llm: Arc<LlmRelay>,
@@ -236,7 +294,7 @@ async fn serve(
     let egress_listener = relay::bind_on_gateway(SocketAddr::new(gateway, EGRESS_PORT), wait).await?;
     let control_listener = relay::bind_on_gateway(SocketAddr::new(gateway, CONTROL_PORT), wait).await?;
     // Only the box may use them; the host sees the box's own address (spike item 1).
-    let egress = Arc::new(Egress::new(&session.config.egress.allow, Some(box_ip), log.clone()));
+    let egress = Arc::new(Egress::new(allow, Some(box_ip), log.clone()));
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
     let handler = llm.clone();
     tasks.push(tokio::spawn(http::serve(llm_listener, Some(box_ip), log.clone(), move |request| {
@@ -278,18 +336,23 @@ async fn serve(
 
 /// `sandcastle up`: one session, one box, until Ctrl-C.
 pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options: Options) -> Result<()> {
-    let plan = plan(cx, path)?;
+    let plan = plan(cx, path, options.vendor.as_deref())?;
     if !options.firewall {
         eprintln!("WARNING: --no-firewall: the box can reach other services on this Mac, and");
         eprintln!("         devices on your network may be able to reach the box.");
     }
     let session = Session::open(cx, store, options.firewall.then_some(Prompt::Terminal), &|_| {})?;
+    // Other vendors' failures do not matter for this box; its own stops `start`.
+    for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| *vendor != plan.vendor) {
+        eprintln!("Note: vendor {vendor} is not usable in this session: {error}");
+    }
     let running = start(cx, &session, plan).await?;
 
     let login_url = running.login_url(cx)?;
     println!("Box {} is up for {}", running.name, running.repo.display());
     println!("  Open this link to chat (it works once): {login_url}");
-    println!("  Allowed hosts: {}", session.config.egress.allow.join(", "));
+    println!("  Vendor: {}", running.vendor);
+    println!("  Allowed hosts: {}", running.allowed_hosts.join(", "));
     if state::is_repo(&running.repo) {
         println!("  The agent works on its own clone. `sandcastle fetch` (in another terminal) brings its commits here.");
     } else {
@@ -479,6 +542,29 @@ async fn wait_for_stop(cx: &App<'_>, name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_box_gets_the_asked_kept_or_only_vendor() {
+        let two = ["requesty".to_string(), "work".to_string()];
+        assert_eq!(choose_vendor(&two, Some("work"), Some("requesty")).unwrap(), "work");
+        assert_eq!(choose_vendor(&two, None, Some("requesty")).unwrap(), "requesty");
+        assert!(choose_vendor(&two, None, None).unwrap_err().to_string().contains("choose one"));
+        assert!(choose_vendor(&two, Some("other"), None).is_err());
+        assert!(choose_vendor(&two, None, Some("gone")).unwrap_err().to_string().contains("no longer configured"));
+        let one = ["default".to_string()];
+        assert_eq!(choose_vendor(&one, None, None).unwrap(), "default");
+        // A box from before vendors, or whose vendor was renamed, with one vendor left.
+        assert_eq!(choose_vendor(&one, None, Some("gone")).unwrap(), "default");
+        assert!(choose_vendor(&[], None, None).is_err());
+    }
+
+    #[test]
+    fn a_box_reaches_the_global_hosts_and_its_own() {
+        let global = ["github.com".to_string(), "registry.npmjs.org".to_string()];
+        let extra = ["pypi.org".to_string(), "github.com".to_string()];
+        assert_eq!(allowed_hosts(&global, &extra), ["github.com", "registry.npmjs.org", "pypi.org"]);
+    }
+
     use super::*;
 
     #[test]

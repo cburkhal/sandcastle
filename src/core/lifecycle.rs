@@ -70,10 +70,11 @@ pub fn doctor(cx: &App) -> Result<()> {
         config.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),
     );
     if let Ok(config) = &config {
+        let vendors = config.vendors();
         check(
-            config.llm.is_some(),
-            "LLM gateway configured".into(),
-            "no [llm] section in the config: `up` cannot start".into(),
+            !vendors.is_empty(),
+            format!("vendors: {}", vendors.keys().cloned().collect::<Vec<_>>().join(", ")),
+            "no vendor (LLM gateway) in the config: `up` cannot start".into(),
         );
     }
 

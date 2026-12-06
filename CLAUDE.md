@@ -124,7 +124,7 @@ Why the login stays (even though "all is local"): an unauthenticated OpenCode se
 ### 2.4 Secrets flow
 
 1. `sandcastle up` checks `bw status`. If not logged in, it logs in: with the API key from the macOS Keychain entries `bitwarden-client-id` and `bitwarden-client-secret` if they exist (see `README.md`), otherwise interactively. If locked, it runs `bw unlock` interactively and keeps `BW_SESSION` in memory for that one command only. After unlocking it runs `bw sync`: `bw` downloads the vault only at login, so items added later were not found (2026-12-06). Offline, the last copy is used.
-2. Resolves every reference in the config (`bitwarden://<item>/<field>` with field `password`, `username`, `uri` or `notes`; `env://NAME` for an environment variable) and hands the values to the relay in memory. `[llm] api_key` must be a reference; `base_url` may be one. In the owner's vault the item is a Login with the gateway URL in the website field and the key in the password field.
+2. Resolves every reference in the config (`bitwarden://<item>/<field>` with field `password`, `username`, `uri` or `notes`; `env://NAME` for an environment variable) and hands the values to the relay in memory. Each vendor's `api_key` must be a reference; `base_url` may be one. Every vendor is read at unlock (2026-12-06): a vendor whose key cannot be read is listed with the reason and does not stop the session, only boxes that use it. `Session::reload_vendors` reads the vendors and keys again (Retry in the app), with the master password again. Only a failed unlock is fatal. In the owner's vault the item is a Login with the gateway URL in the website field and the key in the password field.
 3. The box gets only a dummy key and the relay's address.
 4. `sandcastle down` stops the relay; the key is gone.
 
@@ -241,7 +241,7 @@ sandcastle/
 [secrets]
 kind = "bitwarden"
 
-[llm]
+[vendors.work]
 base_url = "https://<litellm-host>"
 api_key  = "bitwarden://<item-id>/password"
 
@@ -273,7 +273,7 @@ In v1, `up` runs in the foreground: the relay lives as long as that terminal; Ct
 | --- | --- |
 | `sandcastle doctor` | Checks macOS, Apple silicon, `container` version, `bw` login, LiteLLM reachability, the pf anchor line in `/etc/pf.conf` |
 | `sandcastle init` | Writes `config.toml`, builds the image, records its digest, adds the pf anchor line to `/etc/pf.conf` (sudo) |
-| `sandcastle up [path]` | Gets all secrets first, creates network + volumes on first run, starts box, starts relay, loads pf rules, seeds the box's clone, opens browser |
+| `sandcastle up [path] [--vendor name]` | Gets all secrets first, creates network + volumes on first run, starts box, starts relay, loads pf rules, seeds the box's clone, opens browser |
 | `sandcastle down [path]` | Stops box and relay, removes the pf rules; keeps the home and workspace volumes |
 | `sandcastle ls` | Lists boxes: repo, port, status, image digest |
 | `sandcastle fetch [path]` | Fetches the box's commits into the host repo under `refs/remotes/sandcastle/*`; the user merges and pushes with plain Git |
@@ -395,6 +395,9 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | No API key login in the app, and no option to remember one (2026-12-06) | Owner decision: login happens once per Mac and every unlock needs the master password anyway, so a key adds a credential without saving a step. The new-device email code cannot be passed to `bw` without a terminal; for that case the form says to run `bw login` in Terminal. The CLI's Keychain API key login stays |
 | Settings view for gateway, allowlist and limits, saved with `toml_edit`; new hosts are flagged (2026-12-05) | No text editor needed; the user's comments in the file survive |
 | No "install command line tool" button (2026-12-05) | The cask links the CLI, and the app no longer needs it for setup |
+| Vendors: several named gateways in `[vendors.<name>]`, one per box, chosen when the box is created and stored in the box record; the old `[llm]` reads as `default` (2026-12-06) | Owner: work (LiteLLM) and private (Requesty) on one Mac. The choice lives on the host like the push mode, so a repo cannot redirect its requests |
+| All vendor keys are read at unlock; failures are listed, Continue or Retry (2026-12-06) | Keeps "no prompts after unlock" for the vendors that work; a broken one does not block the others |
+| Per-box extra hosts on top of `[egress] allow`, in the box record (2026-12-06) | Owner chose this over an allowlist per vendor: where model requests go and what the agent may download are separate questions. Claude Code boxes will need Anthropic's hosts only for themselves |
 
 ---
 
@@ -484,6 +487,7 @@ A second front end in `ui/` (Tauri 2), on the same library as the CLI. UI draft:
 - **Settings (v0.4.0, owner decisions 2026-12-05):** the gear button opens a form for `[llm]` (URL and key reference), `[egress] allow` and `[limits]`. `config::save_settings` validates everything first (key must be a reference and is never echoed, exact host names only, `https://` or `127.0.0.1` for the URL), drops a trailing `/v1` from the gateway URL (vendors document it with one; the relay adds `/v1/...` itself, and does the same for a URL written by hand, 2026-12-06), then edits the file with `toml_edit`: only changed values are written, comments and other lines stay, the result must parse, and it is written by rename. Hosts added in the form are flagged as a way out for data before saving. Editing the allowlist on the host is within the rule "allowlist changes come only from host config". A broken config file is not loaded into the form; the setup list offers Open config file for it.
 - **sudo -A (fixed in v0.4.0):** `-A` and `SUDO_ASKPASS` were appended after the program, so sudo passed `-A` to the helper as an argument and never used the askpass dialog. `firewall::sudo` now takes the askpass program and puts `-A` before the program.
 - **Box list:** each box has its own Start or Stop button in the list; the detail pane has none.
+- **Vendors (2026-12-06):** Settings edits the list of vendors (name, URL, key reference). `+` with several vendors opens a "New box" form to pick one; with one it starts at once. The detail pane shows the box's vendor (changeable while stopped, `set_box_vendor`) and its extra hosts (`set_box_hosts`, flagged when new, applied at the next start). After unlock, vendors whose key failed show in an amber block with Continue and Retry (`retry_vendors`, master password field). The CLI has `up --vendor`; it has no command for extra hosts yet.
 - **Design (2026-11-13, canvas: https://claude.ai/artifact/VQ8cAeHXA6UFCcWrYDoU2i):** colour says what kind of thing a block is, position says how urgent it is. Neutral: structure and settings (the selected option is inverted). Blue: primary action, running, progress. Amber: needs the owner's decision. Red: destructive and errors. The detail pane runs top to bottom: notices and errors, the box header, "Waiting for you" (the agent's push requests, each with Review, Publish and Drop), the agent's work, settings (the push mode as a three-part switch), delete (red outline at rest, filled on confirm). Unlock lists its three steps. The version is next to the name in the sidebar. Tokens are in `ui/web/style.css`, for light and dark.
 - **Delete a box:** in the detail pane, with a confirmation in the window. Same effect as `sandcastle reset` (`lifecycle::delete`): the box, its network and both volumes go; a running box is stopped first. The host folder is never touched or deleted (owner question, 2026-11-13: the box's content goes, the folder stays).
 - **Search path:** an app started from Finder gets only the system folders in `PATH`. The app adds `/opt/homebrew/bin` and `/usr/local/bin` at start (`search_path` in `ui/src/main.rs`), or `container` and `bw` are not found (v0.2.0 failed this way). Test the app by starting it with `open`, not from a shell.
