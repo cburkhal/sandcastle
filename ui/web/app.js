@@ -13,6 +13,10 @@ let view = null;
 // The settings as last read or saved, to tell which hosts are new.
 let savedSettings = null;
 let selected = null;
+// At start, unlocking runs by itself when it needs no prompt: the firewall
+// service is on (or the app runs with --no-firewall) and every key is in the
+// Keychain. "pending" until the first status says whether it can.
+let autoUnlock = "pending";
 // The command that runs: { kind, box } or null. The window is inert meanwhile.
 let busy = null;
 // The box whose deletion waits for a confirmation, or null.
@@ -197,7 +201,7 @@ function render() {
   $("version").textContent = current.version || "";
   $("session-state").textContent = current.unlocked ? "Secrets in memory, vault locked" : "Locked";
   $("firewall-state").textContent = current.firewall
-    ? (current.unlocked ? "Firewall helper active" : "")
+    ? (current.unlocked ? (current.service === "on" ? "Firewall service active" : "Firewall helper active") : "")
     : "WARNING: started with --no-firewall. Boxes can reach other services on this Mac.";
   const settingsOpen = view === "settings";
   // Settings or the new-box form take the place of the rest.
@@ -223,8 +227,18 @@ function render() {
     drawnRequirements = requirements;
   }
   $("unlock").hidden = current.unlocked || blocked || elsewhere;
-  $("password-row").hidden = !current.needs_password;
-  $("sudo-hint").hidden = !current.firewall || unlocking;
+  // Starting by itself: no form, only what happens.
+  const starting = autoUnlock !== "done";
+  $("unlock-title").textContent = starting ? "Starting sandcastle" : "Unlock sandcastle";
+  $("unlock-intro").hidden = starting;
+  $("unlock-button").hidden = starting;
+  $("password-row").hidden = !current.needs_password || starting;
+  const serviceOn = current.service === "on";
+  $("sudo-hint").hidden = !current.firewall || unlocking || serviceOn || starting;
+  $("service-hint").hidden = !current.firewall || unlocking || serviceOn || current.service === "unavailable" || starting;
+  $("step-2-title").textContent = serviceOn ? "Firewall: the firewall service, no prompt" : "Firewall: Touch ID or macOS password";
+  $("step-3-title").textContent = current.needs_password ? "Vault: read the LLM keys" : "LLM keys from the macOS Keychain";
+  renderService(working);
   $("password").disabled = working;
   $("unlock-button").disabled = working;
   $("unlock-button").textContent = unlocking ? "Unlocking…" : "Unlock";
@@ -523,6 +537,53 @@ function showNewHosts() {
   $("egress-warning").textContent = added.length === 0 ? ""
     : `New: ${added.join(", ")}. Every box can send data to these hosts, for example your code. Add only hosts you would trust with it.`;
 }
+
+// The firewall service and the stored keys, in the settings view. These act
+// at once; they are not part of Save.
+function renderService(working) {
+  const state = current.service;
+  $("service-state").textContent = {
+    on: "Firewall service: on. Unlocking needs no admin prompt.",
+    needs_approval: "Firewall service: waiting for you. Allow sandcastle in System Settings, General, Login Items & Extensions.",
+    off: "Firewall service: off. Each unlock asks for Touch ID or your macOS password.",
+    unavailable: "Firewall service: not in this copy of the app (a development build). Each unlock asks for Touch ID or your macOS password.",
+  }[state] || "";
+  $("service-on").hidden = state !== "off";
+  $("service-settings").hidden = state !== "needs_approval";
+  $("service-off").hidden = state !== "on" && state !== "needs_approval";
+  for (const id of ["service-on", "service-settings", "service-off"]) $(id).disabled = working;
+  const keys = current.saved_keys || 0;
+  $("saved-keys").textContent = keys === 0
+    ? "Saved keys: none. The next unlock asks for your Bitwarden master password and saves the keys it reads."
+    : `Saved keys: ${keys} from your Bitwarden vault, in the macOS Keychain.`;
+  $("forget-keys").disabled = working || keys === 0;
+}
+
+for (const [id, action, busyText] of [
+  ["service-on", "on", "Turning on the firewall service."],
+  ["service-settings", "settings", "Opening System Settings."],
+  ["service-off", "off", "Turning off the firewall service."],
+]) {
+  $(id).addEventListener("click", () => run(
+    { busy: busyText, failed: "Could not change the firewall service", kind: "service" },
+    async () => {
+      const state = await invoke("firewall_service", { action });
+      if (action === "on" && state === "needs_approval") {
+        addNotices(["macOS asks you to allow the firewall service: in System Settings, General, Login Items & Extensions, turn on sandcastle. It is used from the next unlock."]);
+      }
+    },
+  ));
+}
+
+$("forget-keys").addEventListener("click", () => run(
+  { busy: "Removing the saved keys.", failed: "Could not remove the saved keys", kind: "keys" },
+  async () => {
+    const count = await invoke("forget_keys");
+    addNotices([count === 0
+      ? "No keys were saved in the macOS Keychain."
+      : `Removed ${count} saved key${count === 1 ? "" : "s"} from the macOS Keychain. Your vault is unchanged; the next unlock asks for the master password once.`]);
+  },
+));
 
 async function openSettings() {
   try {
@@ -952,5 +1013,19 @@ $("fetch").addEventListener("click", () => run(
   },
 ));
 
-refresh();
+async function start() {
+  await refresh();
+  const noPrompt = !current.unlocked
+    && current.requirements.every((requirement) => requirement.met)
+    && !current.needs_password
+    && (current.service === "on" || !current.firewall);
+  if (noPrompt) {
+    autoUnlock = "running";
+    await run({ busy: "Starting.", failed: "Could not unlock", kind: "unlock" }, () => invoke("unlock", { password: "" }));
+  }
+  autoUnlock = "done";
+  render();
+}
+
+start();
 setInterval(refresh, 5000);

@@ -32,7 +32,7 @@ use crate::agent::Agent;
 use crate::firewall::{self, Prompt};
 use crate::relay::control::Control;
 use crate::relay::egress::Egress;
-use crate::relay::llm::LlmRelay;
+use crate::relay::llm::{KeyRefused, LlmRelay};
 use crate::relay::log::Log;
 use crate::relay::ui::UiGateway;
 use crate::relay::{self, http};
@@ -298,7 +298,22 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         Some(vendor) => {
             let gateway_of_vendor = session.gateway(vendor)?;
             let llm = Arc::new(LlmRelay::new(&gateway_of_vendor.base_url, &gateway_of_vendor.key, log.clone())?);
-            let models = llm.models().await.map_err(|error| error.context(format!("vendor {vendor}")))?;
+            let models = match llm.models().await {
+                Ok(models) => models,
+                Err(error) => {
+                    if error.downcast_ref::<KeyRefused>().is_some() {
+                        // Forget a cached copy, so the next read takes the vault's.
+                        session.key_refused(vendor);
+                        if gateway_of_vendor.from_cache {
+                            return Err(error.context(format!(
+                                "vendor {vendor}: the key came from the macOS Keychain and was removed there; \
+                                 start again to read the current one from the vault"
+                            )));
+                        }
+                    }
+                    return Err(error.context(format!("vendor {vendor}")));
+                }
+            };
             println!("LLM gateway of vendor {vendor} reachable, {} models.", models.len());
             (Some(llm), models)
         }
@@ -447,8 +462,14 @@ async fn serve(
     if session.has_firewall() {
         let interface = host_interface(gateway, wait).await?;
         let ports: &[u16] = if llm.is_some() { &[LLM_PORT, EGRESS_PORT, CONTROL_PORT] } else { &[EGRESS_PORT, CONTROL_PORT] };
-        let rules = firewall::rules(&interface, subnet, gateway, ports, web.as_ref().map(|web| web.port));
-        session.firewall_load(name, &interface, &rules)?;
+        let confinement = firewall::Confinement {
+            interface: interface.clone(),
+            subnet: subnet.to_string(),
+            gateway,
+            relay_ports: ports.to_vec(),
+            agent_port: web.as_ref().map(|web| web.port),
+        };
+        session.firewall_load(name, &confinement)?;
         log.line(&format!("up: firewall rules loaded on {interface}"));
     }
     // The box's clone must exist before the agent starts in it.

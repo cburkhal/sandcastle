@@ -21,6 +21,19 @@ use super::http::{empty, streaming, strip_hop_by_hop, text, Body};
 use super::log::Log;
 use crate::secrets::Secret;
 
+/// The gateway answered 401 or 403 to the key: it is wrong, expired or
+/// rotated. A distinct error, so the session can forget a cached copy.
+#[derive(Debug)]
+pub struct KeyRefused(pub u16);
+
+impl std::fmt::Display for KeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the LLM gateway rejected the key (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for KeyRefused {}
+
 pub struct LlmRelay {
     /// Upstream base URL without a trailing slash, for example `https://host/api`.
     base: String,
@@ -127,7 +140,7 @@ impl LlmRelay {
             .map_err(|error| anyhow!("could not reach the LLM gateway: {error}"))?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            bail!("the LLM gateway rejected the key (HTTP {})", status.as_u16());
+            return Err(KeyRefused(status.as_u16()).into());
         }
         if !status.is_success() {
             bail!("the LLM gateway answered HTTP {} to /v1/models", status.as_u16());

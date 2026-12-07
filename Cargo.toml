@@ -1,6 +1,6 @@
 [package]
 name = "sandcastle"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "One OpenCode instance per Git repo, each in its own Apple container VM"
 license = "MIT"
@@ -24,3 +24,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "tim
 toml = "0.8"
 # Same major as the one `toml` uses, so the lock file gains no new crate.
 toml_edit = "0.22"
+# geteuid for the firewall service. Already in the lock file through tokio.
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Keychain cache for vendor keys (src/secrets/keychain.rs). Already in the
+# lock file through rustls's native certificates: no new crate.
+security-framework = "3"

@@ -1,7 +1,7 @@
 //! Egress proxy: the box's only way to reach anything but the LLM.
 //!
-//! It understands exactly one thing: `CONNECT host:443` to a host on the
-//! allowlist. Everything else is refused and logged. A CONNECT tunnel is
+//! It understands exactly one thing: `CONNECT host:port` to an entry on the
+//! allowlist (`host` means port 443). Everything else is refused and logged. A CONNECT tunnel is
 //! opaque, so the proxy controls *where* the box can talk to, not *what* it
 //! says there (accepted risk, CLAUDE.md section 3).
 
@@ -19,12 +19,10 @@ const MAX_HEAD: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Egress {
-    /// Lowercase host names the box may reach on port 443.
-    allow: Vec<String>,
+    /// Lowercase host names and the port the box may reach each on.
+    allow: Vec<(String, u16)>,
     /// Connections from any other address are dropped.
     only_peer: Option<IpAddr>,
-    /// The only port a tunnel may go to. Always 443, except in tests.
-    port: u16,
     /// Tests tunnel to a local server; in real use private targets are refused.
     allow_private_targets: bool,
     log: Log,
@@ -39,21 +37,23 @@ enum Ask {
 }
 
 impl Egress {
+    /// `allow` holds entries as the config does: `host`, or `host:port`. The
+    /// config checks them; an entry with a port that is not a number is
+    /// dropped here.
     pub fn new(allow: &[String], only_peer: Option<IpAddr>, log: Log) -> Self {
         Egress {
-            allow: allow.iter().map(|host| host.to_ascii_lowercase()).collect(),
+            allow: allow.iter().filter_map(|entry| entry_of(&entry.to_ascii_lowercase())).collect(),
             only_peer,
-            port: 443,
             allow_private_targets: false,
             log,
         }
     }
 
-    /// Exact host match, port 443 only. No wildcards and no suffix matching:
+    /// Exact host and port match. No wildcards and no suffix matching:
     /// `evil-github.com` and `github.com.evil.example` must not pass.
     fn allowed(&self, host: &str, port: u16) -> bool {
         let host = host.to_ascii_lowercase();
-        port == self.port && self.allow.iter().any(|allowed| *allowed == host)
+        self.allow.iter().any(|(allowed, allowed_port)| *allowed == host && *allowed_port == port)
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
@@ -155,6 +155,17 @@ async fn read_head(client: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     }
 }
 
+/// `host` (port 443) or `host:port`.
+fn entry_of(entry: &str) -> Option<(String, u16)> {
+    match entry.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((host.to_string(), port.parse().ok().filter(|port| *port != 0)?))
+        }
+        Some(_) => None,
+        None => Some((entry.to_string(), 443)),
+    }
+}
+
 fn parse(head: &str) -> Option<Ask> {
     let mut parts = head.lines().next()?.split(' ');
     let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
@@ -215,6 +226,15 @@ mod tests {
     fn egress(allow: &[&str]) -> Egress {
         let allow: Vec<String> = allow.iter().map(|h| h.to_string()).collect();
         Egress::new(&allow, None, Log::discard())
+    }
+
+    #[test]
+    fn entries_with_a_port_allow_that_port_only() {
+        let egress = egress(&["github.com", "Example.org:8843", "bad.example:x"]);
+        assert!(egress.allowed("example.org", 8843));
+        assert!(!egress.allowed("example.org", 443));
+        assert!(!egress.allowed("github.com", 8843));
+        assert!(!egress.allowed("bad.example", 443));
     }
 
     #[test]
@@ -311,9 +331,7 @@ mod tests {
             stream.read_exact(&mut buffer).await.unwrap();
             stream.write_all(&buffer).await.unwrap();
         });
-        let mut egress = egress(&["localhost"]);
-        egress.port = echo_port;
-        let proxy = start(egress).await;
+        let proxy = start(egress(&[&format!("localhost:{echo_port}")])).await;
 
         let mut stream = TcpStream::connect(proxy).await.unwrap();
         stream.write_all(format!("CONNECT localhost:{echo_port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();

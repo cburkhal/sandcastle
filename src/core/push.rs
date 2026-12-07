@@ -503,7 +503,7 @@ pub fn instructions(sources: &[Source], allowed_hosts: &[String], own_login: boo
          This is an isolated virtual machine on the owner's Mac. Inside it you may run any command without asking.\n\n\
          ## Limits\n\n\
          {credentials}\
-         - The network reaches only these hosts: {}. Every other host fails. Do not retry or look for a way around \
+         - The network reaches only these hosts, over HTTPS on port 443 unless a port is given: {}. Every other host or port fails. Do not retry or look for a way around \
          it; tell the user which host you needed, and they can allow it.\n\
          - Docker is not available.\n\n\
          {git}",

@@ -25,6 +25,12 @@ cd ui
 # That step needs Automation permission for the terminal and fails without
 # it; the .dmg is the same apart from icon positions.
 CI=true cargo tauri build --config tauri.bundle.conf.json "$@"
+# The firewall service (SMAppService) needs its launchd plist in the bundle.
+for app in "$ROOT"/target/*/bundle/macos/sandcastle.app "$ROOT"/target/release/bundle/macos/sandcastle.app; do
+  [ -d "$app" ] || continue
+  test -f "$app/Contents/Library/LaunchDaemons/io.github.cburkhal.sandcastle.firewall.plist" \
+    || { echo "error: the firewall service's plist is missing in $app" >&2; exit 1; }
+done
 echo
 echo "Built:"
 find "$ROOT/target/release/bundle" -maxdepth 2 \( -name '*.app' -o -name '*.dmg' \) -print
