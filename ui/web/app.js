@@ -443,12 +443,13 @@ function renderBox(box, working) {
 
   $("box-start").hidden = box.running;
   $("box-start").disabled = working || mine;
-  $("chat").hidden = !box.running;
+  // While a Claude box waits for its login, only the login button shows.
+  $("chat").hidden = !box.running || box.needs_login;
   $("chat").disabled = working || mine || box.needs_login;
   $("chat").textContent = box.remote_url ? "Open in Claude app" : "Open chat";
   $("claude-login").hidden = !box.needs_login;
   $("claude-login").disabled = working;
-  $("claude-terminal").hidden = !box.has_terminal || !box.running;
+  $("claude-terminal").hidden = !box.has_terminal || !box.running || box.needs_login;
   $("claude-terminal").disabled = working || mine || box.needs_login;
 
   // Work.
