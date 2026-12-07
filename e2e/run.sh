@@ -285,15 +285,17 @@ fi
 
 step "A folder that holds repositories"
 FOLDER="$WORK/repos-folder"
+# tests uses SHA-256 object IDs, as repos created on GitHub with that option do.
+format() { [ "$1" = tests ] && echo sha256 || echo sha1; }
 for name in stack tests "has space" deep/inner; do
-  git init --quiet -b main "$FOLDER/$name"
+  git init --quiet -b main --object-format="$(format "$name")" "$FOLDER/$name"
   echo "$name" >"$FOLDER/$name/tracked.txt"
   git -C "$FOLDER/$name" add tracked.txt
   git -C "$FOLDER/$name" -c user.name=e2e -c user.email=e2e@example.invalid commit --quiet -m "first in $name"
 done
 echo "SECRET=never-in-the-box" >"$FOLDER/stack/.env"
 for name in stack tests; do
-  git init --quiet --bare "$WORK/remote-$name.git"
+  git init --quiet --bare --object-format="$(format "$name")" "$WORK/remote-$name.git"
   git -C "$FOLDER/$name" remote add origin "$WORK/remote-$name.git"
   git -C "$FOLDER/$name" push --quiet origin main
 done
@@ -315,6 +317,7 @@ if grep -q 'http://127\.0\.0\.1:[0-9]*/' "$FOLDER_LOG"; then
   expect_text "a repository with an unusable folder name is left out with a note" "has space: left out" "$(cat "$FOLDER_LOG")"
   expect_ok "stack is cloned into its own folder" box test -f /workspace/repo/stack/tracked.txt
   expect_ok "tests is cloned into its own folder" box test -f /workspace/repo/tests/tracked.txt
+  expect_text "the SHA-256 repository is cloned as SHA-256" sha256 "$(box git -C /workspace/repo/tests rev-parse --show-object-format 2>&1)"
   expect_fail "a repository two levels down is not in the box" box test -e /workspace/repo/deep
   expect_fail "the left-out repository is not in the box" box test -e "/workspace/repo/has space"
   expect_fail "untracked .env is not in the box" box test -e /workspace/repo/stack/.env
