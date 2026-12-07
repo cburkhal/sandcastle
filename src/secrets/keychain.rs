@@ -101,7 +101,7 @@ mod macos {
         }
 
         fn count(&self) -> usize {
-            accounts(None).len()
+            accounts(self.service, None).len()
         }
     }
 }
