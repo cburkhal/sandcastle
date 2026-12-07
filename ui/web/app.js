@@ -530,12 +530,20 @@ function loginForm() {
 // Host names as the app saves them: trimmed, lower case, no empty lines.
 const hostLines = (text) => text.split("\n").map((line) => line.trim().toLowerCase()).filter(Boolean);
 
+// A warning under a host list for the lines that are not saved yet.
+function warnNew(field, warning, saved, text) {
+  const added = hostLines($(field).value).filter((host) => !saved.includes(host));
+  $(warning).hidden = added.length === 0;
+  $(warning).textContent = added.length === 0 ? "" : `New: ${added.join(", ")}. ${text}`;
+}
+
+const PRIVATE_WARNING = "The agent can reach these devices on your network and send data to them, for example your code. Add only devices you would trust with it.";
+
 function showNewHosts() {
-  const saved = savedSettings ? savedSettings.egress_allow : [];
-  const added = hostLines($("egress").value).filter((host) => !saved.includes(host));
-  $("egress-warning").hidden = added.length === 0;
-  $("egress-warning").textContent = added.length === 0 ? ""
-    : `New: ${added.join(", ")}. Every box can send data to these hosts, for example your code. Add only hosts you would trust with it.`;
+  warnNew("egress", "egress-warning", savedSettings ? savedSettings.egress_allow : [],
+    "Every box can send data to these hosts, for example your code. Add only hosts you would trust with it.");
+  warnNew("egress-private", "egress-private-warning", savedSettings ? savedSettings.egress_private || [] : [],
+    "Every box can reach these devices on your network and send data to them, for example your code. Add only devices you would trust with it.");
 }
 
 // The firewall service and the stored keys, in the settings view. These act
@@ -595,6 +603,7 @@ async function openSettings() {
   $("vendors").replaceChildren(...savedSettings.vendors.map(vendorRow));
   if (savedSettings.vendors.length === 0) $("vendors").append(vendorRow({ name: "", base_url: "", api_key: "" }));
   $("egress").value = savedSettings.egress_allow.join("\n");
+  $("egress-private").value = (savedSettings.egress_private || []).join("\n");
   $("cpus").value = String(savedSettings.cpus);
   $("memory").value = savedSettings.memory;
   showNewHosts();
@@ -668,11 +677,13 @@ function closeSettings() {
 $("open-settings").addEventListener("click", () => (view === "settings" ? closeSettings() : openSettings()));
 $("settings-close").addEventListener("click", closeSettings);
 $("egress").addEventListener("input", showNewHosts);
+$("egress-private").addEventListener("input", showNewHosts);
 $("settings").addEventListener("submit", async (event) => {
   event.preventDefault();
   const settings = {
     vendors: formVendors(),
     egress_allow: hostLines($("egress").value),
+    egress_private: hostLines($("egress-private").value),
     cpus: Math.max(0, Number.parseInt($("cpus").value, 10) || 0),
     memory: $("memory").value,
   };
@@ -882,31 +893,33 @@ function renderBoxSettings(box, working) {
     : "Choose a vendor before starting the box.";
 
   // Not overwritten while being edited; the list refreshes every few seconds.
-  const shown = `${box.name}\n${box.extra_hosts.join("\n")}`;
+  const shown = `${box.name}\n${box.extra_hosts.join("\n")}\n--\n${box.private_hosts.join("\n")}`;
   if (hostsShown === null || !hostsShown.startsWith(`${box.name}\n`)) hostsDirty = false;
   if (shown !== hostsShown && !hostsDirty) {
     $("box-hosts").value = box.extra_hosts.join("\n");
+    $("box-private").value = box.private_hosts.join("\n");
     hostsShown = shown;
     showNewBoxHosts();
   }
   $("box-hosts").disabled = working;
+  $("box-private").disabled = working;
   $("box-hosts-save").disabled = working;
 }
 
 function showNewBoxHosts() {
   const box = current.boxes.find((b) => b.name === selected);
-  const saved = box ? box.extra_hosts : [];
-  const added = hostLines($("box-hosts").value).filter((host) => !saved.includes(host));
-  $("box-hosts-warning").hidden = added.length === 0;
-  $("box-hosts-warning").textContent = added.length === 0 ? ""
-    : `New: ${added.join(", ")}. This box can send data to these hosts, for example your code. Add only hosts you would trust with it.`;
+  warnNew("box-hosts", "box-hosts-warning", box ? box.extra_hosts : [],
+    "This box can send data to these hosts, for example your code. Add only hosts you would trust with it.");
+  warnNew("box-private", "box-private-warning", box ? box.private_hosts : [], PRIVATE_WARNING);
 }
 
-$("box-hosts").addEventListener("input", () => { hostsDirty = true; showNewBoxHosts(); });
+for (const id of ["box-hosts", "box-private"]) {
+  $(id).addEventListener("input", () => { hostsDirty = true; showNewBoxHosts(); });
+}
 $("box-hosts-save").addEventListener("click", async () => {
   const name = selected;
   const ok = await run({ busy: "Saving the hosts.", failed: "Could not save the hosts", kind: "hosts" },
-    () => invoke("set_box_hosts", { name, hosts: hostLines($("box-hosts").value) }));
+    () => invoke("set_box_hosts", { name, hosts: hostLines($("box-hosts").value), private: hostLines($("box-private").value) }));
   if (ok) {
     hostsDirty = false;
     hostsShown = null;

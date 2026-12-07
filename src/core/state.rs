@@ -33,6 +33,10 @@ pub struct BoxRecord {
     /// Here, on the host, for the same reason as `push`.
     #[serde(default)]
     pub extra_hosts: Vec<String>,
+    /// Hosts on the owner's network this box may reach, on top of the
+    /// config's `[egress] private`.
+    #[serde(default)]
+    pub private_hosts: Vec<String>,
     /// The agent the box runs, by kind. `None`: the default (OpenCode). Fixed
     /// when the box is created; its home volume belongs to that agent.
     #[serde(default)]
@@ -262,6 +266,7 @@ mod tests {
             push: PushMode::Ask,
             vendor: None,
             extra_hosts: Vec::new(),
+            private_hosts: Vec::new(),
             agent: None,
         };
         save(&home, &record).unwrap();
@@ -281,6 +286,7 @@ mod tests {
             push: PushMode::Ask,
             vendor: Some("work".into()),
             extra_hosts: vec!["pypi.org".into()],
+            private_hosts: vec!["pi.example.ts.net:8443".into()],
             agent: None,
         };
         save(&home, &record("sc-b")).unwrap();

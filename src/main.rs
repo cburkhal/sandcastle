@@ -112,6 +112,10 @@ enum Command {
         /// add or remove, followed by host names (`host:port` for a port other than 443). Without: show the lists
         action: Option<String>,
         hosts: Vec<String>,
+        /// Hosts on your own network (LAN, Tailscale): they may resolve to
+        /// private addresses, which other hosts may not
+        #[arg(long)]
+        private: bool,
         /// A directory inside the repo
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -172,7 +176,7 @@ fn run(cli: Cli) -> Result<()> {
             push(&cx, &path, branch.as_deref(), repo.as_deref(), review, deny)
         }
         Command::PushMode { mode, path } => push_mode(&cx, &path, mode.as_deref()),
-        Command::Hosts { action, hosts, path } => box_hosts(&cx, &path, action.as_deref(), &hosts),
+        Command::Hosts { action, hosts, private, path } => box_hosts(&cx, &path, action.as_deref(), &hosts, private),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
         Command::ForgetKeys | Command::FirewallService => unreachable!("handled above"),
     }
@@ -270,32 +274,45 @@ fn push_mode(cx: &App, path: &std::path::Path, mode: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn box_hosts(cx: &App, path: &std::path::Path, action: Option<&str>, hosts: &[String]) -> Result<()> {
+fn box_hosts(cx: &App, path: &std::path::Path, action: Option<&str>, hosts: &[String], private: bool) -> Result<()> {
     let name = state::box_name(&state::box_root(path)?);
     let record = state::load(cx.home, &name)?
         .ok_or_else(|| anyhow!("no box for this folder yet; `sandcastle up` creates it"))?;
     let Some(action) = action else {
-        let global = config::load(cx.home)?.egress.allow;
-        println!("All boxes ([egress] allow): {}", list_or_none(&global));
-        println!("This box only:              {}", list_or_none(&record.extra_hosts));
+        let egress = config::load(cx.home)?.egress;
+        println!("All boxes ([egress] allow):           {}", list_or_none(&egress.allow));
+        println!("This box only:                        {}", list_or_none(&record.extra_hosts));
+        println!("Your network, all boxes ([egress] private): {}", list_or_none(&egress.private));
+        println!("Your network, this box only (--private):    {}", list_or_none(&record.private_hosts));
         return Ok(());
     };
     if hosts.is_empty() {
         bail!("name at least one host after `{action}`");
     }
     let given = config::clean_hosts(hosts)?;
-    let mut new = record.extra_hosts.clone();
+    let old = if private { &record.private_hosts } else { &record.extra_hosts };
+    let mut new = old.clone();
     match action {
-        "add" => new.extend(given.iter().filter(|host| !record.extra_hosts.contains(host)).cloned()),
+        "add" => new.extend(given.iter().filter(|host| !old.contains(host)).cloned()),
         "remove" => new.retain(|host| !given.contains(host)),
         other => bail!("unknown action \"{other}\" (add, remove)"),
     }
-    let added: Vec<&String> = new.iter().filter(|host| !record.extra_hosts.contains(host)).collect();
-    state::update(cx.home, &name, |record| record.extra_hosts = new.clone())?;
-    println!("This box only: {}", list_or_none(&new));
+    let added: Vec<&String> = new.iter().filter(|host| !old.contains(host)).collect();
+    state::update(cx.home, &name, |record| {
+        if private {
+            record.private_hosts = new.clone()
+        } else {
+            record.extra_hosts = new.clone()
+        }
+    })?;
+    println!("{}: {}", if private { "Your network, this box only" } else { "This box only" }, list_or_none(&new));
     if !added.is_empty() {
         let added: Vec<&str> = added.iter().map(|host| host.as_str()).collect();
-        println!("WARNING: the agent can send data to {}.", added.join(", "));
+        if private {
+            println!("WARNING: the agent can reach {} on your network and send data there.", added.join(", "));
+        } else {
+            println!("WARNING: the agent can send data to {}.", added.join(", "));
+        }
     }
     println!("Applies at the next start of the box.");
     Ok(())

@@ -290,6 +290,8 @@ struct BoxView {
     vendor: Option<String>,
     /// Hosts on top of the config's allowlist, for this box only.
     extra_hosts: Vec<String>,
+    /// Hosts on the owner's network, for this box only.
+    private_hosts: Vec<String>,
     /// The agent's kind and its name for people.
     agent: String,
     agent_title: String,
@@ -419,6 +421,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             requests: push::pending(&inner.home, &record.name).unwrap_or_default(),
             vendor: record.vendor,
             extra_hosts: record.extra_hosts,
+            private_hosts: record.private_hosts,
             name: record.name,
             repo: record.repo.display().to_string(),
             }
@@ -836,12 +839,17 @@ async fn set_box_vendor(inner: Shared<'_>, name: String, vendor: String) -> Resu
     state::update(&inner.home, &name, |record| record.vendor = Some(vendor)).map_err(text)
 }
 
-/// Set the hosts this box may reach on top of the config's allowlist. They
-/// apply at the box's next start.
+/// Set the hosts this box may reach on top of the config's lists: public
+/// ones and ones on the owner's network. They apply at the box's next start.
 #[tauri::command]
-fn set_box_hosts(inner: Shared<'_>, name: String, hosts: Vec<String>) -> Result<(), String> {
+fn set_box_hosts(inner: Shared<'_>, name: String, hosts: Vec<String>, private: Vec<String>) -> Result<(), String> {
     let clean = config::clean_hosts(&hosts).map_err(text)?;
-    state::update(&inner.home, &name, |record| record.extra_hosts = clean).map_err(text)
+    let private = config::clean_hosts(&private).map_err(text)?;
+    state::update(&inner.home, &name, |record| {
+        record.extra_hosts = clean;
+        record.private_hosts = private;
+    })
+    .map_err(text)
 }
 
 /// Read the vendors and their keys again, after a key failed at unlock or

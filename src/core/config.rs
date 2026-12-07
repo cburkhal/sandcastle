@@ -77,11 +77,18 @@ fn default_secrets() -> Kind {
 #[serde(deny_unknown_fields)]
 pub struct Egress {
     pub allow: Vec<String>,
+    /// Hosts on the owner's own network (LAN, Tailscale) a box may reach.
+    /// Only these may resolve to private addresses; see the egress proxy.
+    #[serde(default)]
+    pub private: Vec<String>,
 }
 
 impl Default for Egress {
     fn default() -> Self {
-        Egress { allow: ["registry.npmjs.org", "github.com", "codeload.github.com"].map(String::from).to_vec() }
+        Egress {
+            allow: ["registry.npmjs.org", "github.com", "codeload.github.com"].map(String::from).to_vec(),
+            private: Vec::new(),
+        }
     }
 }
 
@@ -126,6 +133,9 @@ pub fn parse(text: &str) -> Result<Config> {
     if let Some(entry) = config.egress.allow.iter().find(|entry| allow_entry(entry).is_none()) {
         bail!("[egress] allow: \"{entry}\" {NOT_AN_ENTRY}");
     }
+    if let Some(entry) = config.egress.private.iter().find(|entry| allow_entry(entry).is_none()) {
+        bail!("[egress] private: \"{entry}\" {NOT_AN_ENTRY}");
+    }
     Ok(config)
 }
 
@@ -159,6 +169,9 @@ pub struct Settings {
     /// In name order. Empty: no gateway configured.
     pub vendors: Vec<VendorSettings>,
     pub egress_allow: Vec<String>,
+    /// Hosts on the owner's network (`[egress] private`).
+    #[serde(default)]
+    pub egress_private: Vec<String>,
     pub cpus: u32,
     pub memory: String,
 }
@@ -186,6 +199,7 @@ impl Settings {
                 .map(|(name, llm)| VendorSettings { name, base_url: llm.base_url, api_key: llm.api_key })
                 .collect(),
             egress_allow: config.egress.allow.clone(),
+            egress_private: config.egress.private.clone(),
             cpus: config.limits.cpus,
             memory: config.limits.memory.clone(),
         }
@@ -193,14 +207,17 @@ impl Settings {
 
     /// Trimmed, host names in lower case, duplicates and empty lines gone.
     fn normalized(&self) -> Self {
-        let mut allow: Vec<String> = Vec::new();
-        for host in &self.egress_allow {
-            let host = host.trim().to_ascii_lowercase();
-            // Kept as typed when invalid, so `problems` can name it.
-            let host = canonical_entry(&host).unwrap_or(host);
-            if !host.is_empty() && !allow.contains(&host) {
-                allow.push(host);
+        fn entries(hosts: &[String]) -> Vec<String> {
+            let mut clean: Vec<String> = Vec::new();
+            for host in hosts {
+                let host = host.trim().to_ascii_lowercase();
+                // Kept as typed when invalid, so `problems` can name it.
+                let host = canonical_entry(&host).unwrap_or(host);
+                if !host.is_empty() && !clean.contains(&host) {
+                    clean.push(host);
+                }
             }
+            clean
         }
         let mut vendors: Vec<VendorSettings> = self
             .vendors
@@ -214,7 +231,8 @@ impl Settings {
         vendors.sort_by(|a, b| a.name.cmp(&b.name));
         Settings {
             vendors,
-            egress_allow: allow,
+            egress_allow: entries(&self.egress_allow),
+            egress_private: entries(&self.egress_private),
             cpus: self.cpus,
             memory: self.memory.trim().to_string(),
         }
@@ -249,7 +267,7 @@ impl Settings {
                 ));
             }
         }
-        for host in &self.egress_allow {
+        for host in self.egress_allow.iter().chain(&self.egress_private) {
             if allow_entry(host).is_none() {
                 problems.push(format!("\"{host}\" {NOT_AN_ENTRY}"));
             }
@@ -377,6 +395,16 @@ fn edit_settings(text: &str, old: &Settings, new: &Settings) -> Result<String> {
         table(&mut doc, "egress");
         doc["egress"]["allow"] = value(new.egress_allow.iter().map(String::as_str).collect::<Array>());
     }
+    if new.egress_private != old.egress_private {
+        table(&mut doc, "egress");
+        if new.egress_private.is_empty() {
+            if let Some(egress) = doc["egress"].as_table_mut() {
+                egress.remove("private");
+            }
+        } else {
+            doc["egress"]["private"] = value(new.egress_private.iter().map(String::as_str).collect::<Array>());
+        }
+    }
     if (new.cpus, &new.memory) != (old.cpus, &old.memory) {
         table(&mut doc, "limits");
         doc["limits"]["cpus"] = value(i64::from(new.cpus));
@@ -490,6 +518,15 @@ mod tests {
         let config = load(&home).unwrap();
         assert_eq!(config.vendors()["work"].api_key, "bitwarden://gateway/password");
         assert_eq!(config.egress.allow.last().unwrap(), "example.org");
+        assert!(config.egress.private.is_empty(), "no private list unless one is given");
+
+        let mut private = Settings::of(&config);
+        private.egress_private = vec!["Pi.Example.TS.net:8443".into()];
+        save_settings(&home, &private).unwrap();
+        assert_eq!(load(&home).unwrap().egress.private, ["pi.example.ts.net:8443"]);
+        private.egress_private.clear();
+        save_settings(&home, &private).unwrap();
+        assert!(!fs::read_to_string(path(&home)).unwrap().contains("private"), "an empty list leaves no line");
 
         // Clearing the gateway removes the section again.
         save_settings(&home, &settings("", "")).unwrap();
@@ -536,6 +573,7 @@ mod tests {
         assert!(clean_hosts(&["example.org:http"]).is_err());
         let base = "[runtime]\nkind = \"apple-container\"\n[egress]\nallow = ";
         assert!(parse(&format!("{base}[\"example.org:8843\"]\n")).is_ok());
+        assert!(parse(&format!("{base}[]\nprivate = [\"pi.example.ts.net:8443\"]\n")).is_ok());
         assert!(parse(&format!("{base}[\"https://example.org\"]\n")).is_err());
     }
 

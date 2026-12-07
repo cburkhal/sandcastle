@@ -235,6 +235,14 @@ sandcastle hosts add api.example.org:8843   # a port other than 443
 
 Each added host is a way out for data from that box. An entry without a port means 443; `host:port` allows that one port (v0.4.2), here and in `[egress] allow`. The box reaches every entry through the relay as an opaque tunnel, so the service must speak HTTPS (or another protocol over TLS) for the traffic to be encrypted; plain `http://` is not proxied.
 
+Hosts on your own network, such as a Raspberry Pi on your LAN or tailnet, need the private list. Every other entry must resolve to a public address, so a box cannot reach your network through a name. Entries on the private list may resolve to LAN or Tailscale addresses (never to the Mac itself):
+
+```
+sandcastle hosts add --private pi.<tailnet>.ts.net:8443   # this box
+```
+
+For every box, add them in Settings under "Hosts on your own network", or as `private = [...]` under `[egress]` in the config. The agent can then reach those devices and send data to them.
+
 ### Letting the agent push
 
 The agent can also run `git push origin <branch>` in the box. The box has no credentials and pushes nothing itself: the request goes to your Mac, which fetches the branch and pushes it with your own Git setup, always as `sandcastle/<branch>` on your remote. The agent cannot touch `main` or any other branch, cannot force and cannot delete.

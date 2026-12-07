@@ -1,7 +1,9 @@
 //! Egress proxy: the box's only way to reach anything but the LLM.
 //!
 //! It understands exactly one thing: `CONNECT host:port` to an entry on the
-//! allowlist (`host` means port 443). Everything else is refused and logged. A CONNECT tunnel is
+//! allowlist (`host` means port 443). An allowlisted name must resolve to a
+//! public address; names on the private list (the owner's LAN or Tailscale)
+//! may also resolve to private ones, never to the Mac itself. Everything else is refused and logged. A CONNECT tunnel is
 //! opaque, so the proxy controls *where* the box can talk to, not *what* it
 //! says there (accepted risk, CLAUDE.md section 3).
 
@@ -21,6 +23,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Egress {
     /// Lowercase host names and the port the box may reach each on.
     allow: Vec<(String, u16)>,
+    /// Entries that may resolve to an address on the owner's network.
+    private: Vec<(String, u16)>,
     /// Connections from any other address are dropped.
     only_peer: Option<IpAddr>,
     /// Tests tunnel to a local server; in real use private targets are refused.
@@ -40,9 +44,13 @@ impl Egress {
     /// `allow` holds entries as the config does: `host`, or `host:port`. The
     /// config checks them; an entry with a port that is not a number is
     /// dropped here.
-    pub fn new(allow: &[String], only_peer: Option<IpAddr>, log: Log) -> Self {
+    pub fn new(allow: &[String], private: &[String], only_peer: Option<IpAddr>, log: Log) -> Self {
+        let entries = |list: &[String]| -> Vec<(String, u16)> {
+            list.iter().filter_map(|entry| entry_of(&entry.to_ascii_lowercase())).collect()
+        };
         Egress {
-            allow: allow.iter().filter_map(|entry| entry_of(&entry.to_ascii_lowercase())).collect(),
+            allow: entries(allow),
+            private: entries(private),
             only_peer,
             allow_private_targets: false,
             log,
@@ -52,8 +60,11 @@ impl Egress {
     /// Exact host and port match. No wildcards and no suffix matching:
     /// `evil-github.com` and `github.com.evil.example` must not pass.
     fn allowed(&self, host: &str, port: u16) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.allow.iter().any(|(allowed, allowed_port)| *allowed == host && *allowed_port == port)
+        self.allow.iter().chain(&self.private).any(|entry| matches(entry, host, port))
+    }
+
+    fn private_entry(&self, host: &str, port: u16) -> bool {
+        self.private.iter().any(|entry| matches(entry, host, port))
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
@@ -116,21 +127,35 @@ impl Egress {
 
     /// Resolve on the host (the box has no DNS) and connect.
     async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        let private_entry = self.private_entry(host, port);
+        let mut skipped_private = false;
         let addresses: Vec<SocketAddr> = timeout(IO_TIMEOUT, tokio::net::lookup_host((host, port)))
             .await
             .map_err(|_| "name lookup timed out".to_string())?
             .map_err(|_| "name lookup failed".to_string())?
             .collect();
         for address in addresses {
-            // An allowlisted name must not become a way into the host or the LAN.
-            if !self.allow_private_targets && !is_public(address.ip()) {
+            // An allowlisted name must not become a way into the host or the
+            // LAN; a name on the private list only into the owner's network.
+            let ip = address.ip();
+            let fits = is_public(ip) || (private_entry && on_owner_network(ip));
+            if !self.allow_private_targets && !fits {
+                skipped_private |= on_owner_network(ip);
                 continue;
             }
             if let Ok(Ok(stream)) = timeout(IO_TIMEOUT, TcpStream::connect(address)).await {
                 return Ok(stream);
             }
         }
-        Err("no reachable public address".to_string())
+        Err(if skipped_private {
+            "it resolves to an address on a private network (LAN or Tailscale); \
+             to allow that, put it on the private network list instead"
+                .to_string()
+        } else if private_entry {
+            "no reachable address on the internet or your network".to_string()
+        } else {
+            "no reachable public address".to_string()
+        })
     }
 }
 
@@ -152,6 +177,26 @@ async fn read_head(client: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         if buffer.len() > MAX_HEAD {
             return None;
         }
+    }
+}
+
+fn matches((allowed, allowed_port): &(String, u16), host: &str, port: u16) -> bool {
+    allowed.eq_ignore_ascii_case(host) && *allowed_port == port
+}
+
+/// An address on the owner's own network: a private IPv4 range, Tailscale's
+/// 100.64.0.0/10, or an IPv6 unique local address. Never loopback or
+/// link-local: those reach the Mac itself.
+fn on_owner_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => on_owner_network(IpAddr::V4(v4)),
+            None => v6.segments()[0] & 0xfe00 == 0xfc00,
+        },
     }
 }
 
@@ -225,7 +270,7 @@ mod tests {
 
     fn egress(allow: &[&str]) -> Egress {
         let allow: Vec<String> = allow.iter().map(|h| h.to_string()).collect();
-        Egress::new(&allow, None, Log::discard())
+        Egress::new(&allow, &[], None, Log::discard())
     }
 
     #[test]
@@ -235,6 +280,31 @@ mod tests {
         assert!(!egress.allowed("example.org", 443));
         assert!(!egress.allowed("github.com", 8843));
         assert!(!egress.allowed("bad.example", 443));
+    }
+
+    #[test]
+    fn private_entries_reach_the_owners_network_only() {
+        let private: Vec<String> = vec!["pi.example.ts.net:8443".into()];
+        let egress = Egress::new(&["github.com".into()], &private, None, Log::discard());
+        assert!(egress.allowed("pi.example.ts.net", 8443));
+        assert!(egress.private_entry("PI.example.ts.net", 8443));
+        assert!(!egress.private_entry("github.com", 443));
+        assert!(!egress.allowed("pi.example.ts.net", 443));
+        for owner in ["10.1.2.3", "172.16.0.9", "192.168.1.20", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"] {
+            assert!(on_owner_network(owner.parse().unwrap()), "{owner}");
+        }
+        for not_owner in ["127.0.0.1", "169.254.1.1", "0.0.0.0", "8.8.8.8", "100.128.0.1", "::1", "fe80::1", "2001:db8::1"] {
+            assert!(!on_owner_network(not_owner.parse().unwrap()), "{not_owner}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_entry_still_never_reaches_the_mac_itself() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let egress = Egress::new(&[], &["localhost".into()], None, Log::discard());
+        tokio::spawn(Arc::new(egress).serve(listener));
+        assert!(exchange(proxy, "CONNECT localhost:443 HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 502"));
     }
 
     #[test]
@@ -347,7 +417,7 @@ mod tests {
     #[tokio::test]
     async fn drops_connections_from_other_peers() {
         let allow = vec!["github.com".to_string()];
-        let egress = Egress::new(&allow, Some("192.0.2.7".parse().unwrap()), Log::discard());
+        let egress = Egress::new(&allow, &[], Some("192.0.2.7".parse().unwrap()), Log::discard());
         let proxy = start(egress).await;
         let mut stream = TcpStream::connect(proxy).await.unwrap();
         let _ = stream.write_all(b"CONNECT github.com:443 HTTP/1.1\r\n\r\n").await;

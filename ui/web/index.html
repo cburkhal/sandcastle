@@ -93,6 +93,12 @@
         <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
         <p id="egress-warning" class="warning" hidden></p>
       </div>
+      <div>
+        <label for="egress-private">Hosts on your own network (LAN, Tailscale), same form</label>
+        <textarea id="egress-private" rows="2" spellcheck="false" aria-describedby="egress-private-hint egress-private-warning"></textarea>
+        <p id="egress-private-hint" class="hint">Hosts above must have a public address, so a box cannot reach your network through them. Only hosts here may resolve to private or Tailscale addresses. The Mac itself stays out of reach.</p>
+        <p id="egress-private-warning" class="warning" hidden></p>
+      </div>
     </fieldset>
     <fieldset>
       <legend>Limits for each box</legend>
@@ -207,6 +213,9 @@
       <label for="box-hosts">On top of the hosts in Settings. One per line, exact names, <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
       <textarea id="box-hosts" rows="3" spellcheck="false" aria-describedby="box-hosts-warning"></textarea>
       <p id="box-hosts-warning" class="warning" hidden></p>
+      <label for="box-private">Hosts on your own network (LAN, Tailscale) for this box. Only these may resolve to private or Tailscale addresses.</label>
+      <textarea id="box-private" rows="2" spellcheck="false" aria-describedby="box-private-warning"></textarea>
+      <p id="box-private-warning" class="warning" hidden></p>
       <div class="row">
         <p class="hint">Applies when the box starts next.</p>
         <button id="box-hosts-save">Save hosts</button>
