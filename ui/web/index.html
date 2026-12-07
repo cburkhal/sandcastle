@@ -126,8 +126,17 @@
 
     <form id="settings" hidden novalidate>
       <fieldset data-settings-tab="vendors">
+        <legend>Key storage</legend>
+        <p class="hint">Where vendor keys are kept. New vendors use the default; each vendor can choose another.</p>
+        <div class="segments" role="radiogroup" aria-label="Default key storage">
+          <label><input type="radio" name="default-store" value="keychain"> macOS Keychain</label>
+          <label><input type="radio" name="default-store" value="bitwarden"> Bitwarden</label>
+        </div>
+        <p class="hint"><strong>macOS Keychain:</strong> paste the key once; nothing else to install, no password at unlock. <strong>Bitwarden:</strong> the key stays in your vault; needs the Bitwarden CLI (the setup list shows what is missing once you lock), and the master password when a key is read from the vault.</p>
+      </fieldset>
+      <fieldset data-settings-tab="vendors">
         <legend>Vendors</legend>
-        <p class="hint">The LLM gateways the agent's model requests go to; each box uses one. The key reference says where the key is in your vault, never the key itself. Keys are read when you unlock.</p>
+        <p class="hint">The LLM gateways (OpenAI-compatible URLs) the agent's model requests go to; each box uses one. A key pasted here goes into the macOS Keychain, never into the config file. Keys are read when you unlock.</p>
         <div id="vendors"></div>
         <button id="add-vendor" type="button">Add vendor</button>
         <p class="hint">A new or changed vendor takes effect at the next unlock, or after Retry.</p>

@@ -43,8 +43,13 @@ pub fn requirements(cx: &App, store: &dyn SecretStore, with_firewall: bool) -> V
     let mut list = cx.runtime.requirements();
     let image = image_state(cx);
     let anchor = with_firewall.then(|| firewall::anchor_configured().unwrap_or(false));
-    list.extend(store.requirements());
-    list.extend(own(&config::load(cx.home), &config::path(cx.home), anchor, image));
+    let config = config::load(cx.home);
+    // The store's tools only when something uses it: keys in the macOS
+    // Keychain need nothing installed. A broken config shows its own step.
+    if config.as_ref().is_ok_and(|config| config.uses_store(store.scheme())) {
+        list.extend(store.requirements());
+    }
+    list.extend(own(&config, &config::path(cx.home), anchor, image));
     list
 }
 
@@ -96,7 +101,7 @@ fn own(config: &Result<Config>, config_path: &Path, anchor: Option<bool>, image:
         Ok(_) => Requirement::missing(
             "llm",
             LLM,
-            "At least one vendor: a gateway the agent's model requests go to, and a reference to its key in your vault.",
+            "At least one vendor: a gateway the agent's model requests go to (an OpenAI-compatible URL), and its key.",
             vec![Fix::Settings],
         ),
         Err(_) => Requirement::missing("llm", LLM, "Fix the config file first.", Vec::new()),

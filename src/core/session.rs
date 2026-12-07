@@ -17,7 +17,7 @@ use super::config::{self, Config};
 use super::lifecycle::App;
 use crate::firewall::{self, Firewall, Prompt};
 use crate::runtime::BoxState;
-use crate::secrets::{self, KeyCache, Resolver, Secret, SecretStore};
+use crate::secrets::{self, Keyring, Resolver, Secret, SecretStore};
 
 pub struct Session {
     pub config: Config,
@@ -28,7 +28,8 @@ pub struct Session {
     gateways: Mutex<Gateways>,
     /// `None`: no firewall rules (testing without root).
     firewall: Option<Mutex<Firewall>>,
-    cache: Box<dyn KeyCache>,
+    cache: Box<dyn Keyring>,
+    stored: Box<dyn Keyring>,
 }
 
 type Gateways = BTreeMap<String, Result<Arc<Gateway>, String>>;
@@ -72,7 +73,7 @@ pub fn needs_store_password(cx: &App, store: &dyn SecretStore) -> Result<bool> {
     Ok(needs_store(&config, store, &*secrets::key_cache()))
 }
 
-fn needs_store(config: &Config, store: &dyn SecretStore, cache: &dyn KeyCache) -> bool {
+fn needs_store(config: &Config, store: &dyn SecretStore, cache: &dyn Keyring) -> bool {
     let vendors = config.vendors();
     let values: Vec<&str> = vendors.values().flat_map(|llm| [llm.base_url.as_str(), llm.api_key.as_str()]).collect();
     Resolver::needs_store(store, cache, &values)
@@ -80,11 +81,11 @@ fn needs_store(config: &Config, store: &dyn SecretStore, cache: &dyn KeyCache) -
 
 /// Read every vendor's URL and key, from the cache where it has them. Only
 /// unlocking the store is fatal.
-fn read_gateways(config: &Config, store: &mut dyn SecretStore, cache: &dyn KeyCache) -> Result<Gateways> {
+fn read_gateways(config: &Config, store: &mut dyn SecretStore, cache: &dyn Keyring, stored: &dyn Keyring) -> Result<Gateways> {
     let vendors = config.vendors();
     let needs_store = needs_store(config, store, cache);
     let prefix = format!("{}://", store.scheme());
-    let mut resolver = Resolver::with_cache(store, cache);
+    let mut resolver = Resolver::with_keyrings(store, cache, stored);
     if needs_store {
         resolver.unlock("the LLM keys")?;
     }
@@ -163,8 +164,9 @@ impl Session {
 
         progress(Step::Secrets);
         let cache = secrets::key_cache();
-        let gateways = Mutex::new(read_gateways(&config, store, &*cache)?);
-        Ok(Session { config, gateways, firewall, cache })
+        let stored = secrets::stored_keys();
+        let gateways = Mutex::new(read_gateways(&config, store, &*cache, &*stored)?);
+        Ok(Session { config, gateways, firewall, cache, stored })
     }
 
     /// Read the vendors from the config file and every key again, for
@@ -173,7 +175,7 @@ impl Session {
     /// the rest of the config (allowlist, limits) stays as it was at unlock.
     pub fn reload_vendors(&self, cx: &App, store: &mut dyn SecretStore) -> Result<()> {
         let config = config::load(cx.home)?;
-        let gateways = read_gateways(&config, store, &*self.cache)?;
+        let gateways = read_gateways(&config, store, &*self.cache, &*self.stored)?;
         *self.gateways.lock().map_err(|_| anyhow!("the session is in a broken state"))? = gateways;
         Ok(())
     }
@@ -280,13 +282,13 @@ mod tests {
         let cache = MemoryCache::default();
         let mut store = Store { unlocks: 0 };
         assert!(needs_store(&config, &store, &cache));
-        let first = read_gateways(&config, &mut store, &cache).unwrap();
+        let first = read_gateways(&config, &mut store, &cache, &crate::secrets::NoKeyring).unwrap();
         assert_eq!(store.unlocks, 1);
         let work = first["work"].as_ref().unwrap();
         assert_eq!((work.base_url.as_str(), work.key.expose(), work.from_cache), ("vault:gw/uri", "vault:gw/password", false));
 
         assert!(!needs_store(&config, &store, &cache), "everything is cached now");
-        let second = read_gateways(&config, &mut store, &cache).unwrap();
+        let second = read_gateways(&config, &mut store, &cache, &crate::secrets::NoKeyring).unwrap();
         assert_eq!(store.unlocks, 1, "no master password the second time");
         let work = second["work"].as_ref().unwrap();
         assert!(work.from_cache);
@@ -299,12 +301,13 @@ mod tests {
         let config = config::parse(CONFIG).unwrap();
         let cache = MemoryCache::default();
         let mut store = Store { unlocks: 0 };
-        read_gateways(&config, &mut store, &cache).unwrap();
+        read_gateways(&config, &mut store, &cache, &crate::secrets::NoKeyring).unwrap();
         let session = Session {
             config: config::parse(CONFIG).unwrap(),
-            gateways: Mutex::new(read_gateways(&config, &mut store, &cache).unwrap()),
+            gateways: Mutex::new(read_gateways(&config, &mut store, &cache, &crate::secrets::NoKeyring).unwrap()),
             firewall: None,
             cache: Box::new(MemoryCache(Mutex::new(cache.0.lock().unwrap().clone()))),
+            stored: Box::new(crate::secrets::NoKeyring),
         };
         session.key_refused("work");
         assert!(session.gateway("work").err().unwrap().to_string().contains("macOS Keychain"));

@@ -131,9 +131,15 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
-    /// Remove the LLM keys kept in the macOS Keychain; the next start reads
-    /// them from the vault again
+    /// Remove the LLM keys cached in the macOS Keychain from the vault; the
+    /// next start reads them from the vault again. Keys kept only in the
+    /// Keychain (`key set`) stay
     ForgetKeys,
+    /// Keep a vendor's key in the macOS Keychain (keychain://<vendor>)
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
     /// The firewall service, run as root by launchd once the app turned it on
     #[command(hide = true)]
     FirewallService,
@@ -147,6 +153,20 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Store the key (asked for without echo, or read from a pipe) and point
+    /// the vendor at it. Adds the vendor when --url is given
+    Set {
+        vendor: String,
+        /// The vendor's gateway URL, for a new vendor or to change it
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Remove the vendor's key from the macOS Keychain
+    Remove { vendor: String },
+}
+
 fn main() {
     if let Err(error) = run(Cli::parse()) {
         eprintln!("error: {error:#}");
@@ -158,6 +178,10 @@ fn run(cli: Cli) -> Result<()> {
     // Root under launchd: no home folder, no runtime, nothing but pf.
     if matches!(cli.command, Command::FirewallService) {
         return sandcastle::firewall::serve_service();
+    }
+    if let Command::Key { action } = &cli.command {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
+        return key(&home, action);
     }
     if matches!(cli.command, Command::ForgetKeys) {
         let count = sandcastle::secrets::key_cache().forget_all()?;
@@ -190,7 +214,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Merge { setting, path } => merge(&cx, &path, setting.as_deref()),
         Command::Hosts { action, hosts, private, path } => box_hosts(&cx, &path, action.as_deref(), &hosts, private),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
-        Command::ForgetKeys | Command::FirewallService => unreachable!("handled above"),
+        Command::ForgetKeys | Command::FirewallService | Command::Key { .. } => unreachable!("handled above"),
     }
 }
 
@@ -377,4 +401,48 @@ fn up(cx: &App, path: &std::path::Path, options: Options) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(sandcastle::core::up::run(cx, &mut store, path, options))
+}
+
+/// `sandcastle key`: keys that live only in the macOS Keychain.
+fn key(home: &std::path::Path, action: &KeyAction) -> Result<()> {
+    let stored = sandcastle::secrets::stored_keys();
+    match action {
+        KeyAction::Set { vendor, url } => {
+            if !sandcastle::secrets::is_key_name(vendor) {
+                bail!("vendor names use lower-case letters, digits and hyphens, for example work");
+            }
+            let value = read_hidden(&format!("Key of vendor {vendor} (kept in the macOS Keychain, not shown): "))?;
+            if value.is_empty() {
+                bail!("no key given");
+            }
+            config::set_vendor_key(home, vendor, url.as_deref(), config::PastedKey(value), &*stored)?;
+            println!("Stored the key of vendor {vendor} in the macOS Keychain; the config refers to it as keychain://{vendor}.");
+        }
+        KeyAction::Remove { vendor } => {
+            stored.forget(vendor);
+            println!("Removed the key of vendor {vendor} from the macOS Keychain (if there was one).");
+        }
+    }
+    Ok(())
+}
+
+/// One line from the terminal without echo, or from a pipe as it is.
+fn read_hidden(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    if terminal {
+        eprint!("{prompt}");
+        std::io::stderr().flush()?;
+        // `stty` acts on its standard input, the terminal.
+        std::process::Command::new("stty").arg("-echo").status()?;
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if terminal {
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim().to_string())
 }

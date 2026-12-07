@@ -739,8 +739,11 @@ async function openSettings() {
 
 // The form as saved; drops unsaved edits.
 function fillSettings() {
+  for (const radio of document.querySelectorAll('input[name="default-store"]')) {
+    radio.checked = radio.value === savedSettings.default_store;
+  }
   $("vendors").replaceChildren(...savedSettings.vendors.map(vendorRow));
-  if (savedSettings.vendors.length === 0) $("vendors").append(vendorRow({ name: "", base_url: "", api_key: "" }));
+  if (savedSettings.vendors.length === 0) $("vendors").append(vendorRow(newVendor()));
   $("egress").value = savedSettings.egress_allow.join("\n");
   $("egress-private").value = (savedSettings.egress_private || []).join("\n");
   $("cpus").value = String(savedSettings.cpus);
@@ -756,7 +759,16 @@ function markSettingsDirty() {
   render();
 }
 
-// One vendor in the settings form: name, gateway URL, key reference.
+// The default store as chosen in the form right now.
+const defaultStore = () => (document.querySelector('input[name="default-store"]:checked') || {}).value || "keychain";
+const newVendor = () => ({ name: "", base_url: "", api_key: defaultStore() === "keychain" ? "keychain://" : "", key_stored: false });
+
+// Where a vendor's key is: from its reference.
+const storeOf = (reference) => reference.startsWith("keychain://") ? "keychain"
+  : reference === "" || reference.startsWith("bitwarden://") ? "bitwarden" : "other";
+
+// One vendor in the settings form: name, gateway URL, and its key: pasted
+// into the Keychain, or a reference into Bitwarden (or env:// by hand).
 let vendorRows = 0;
 function vendorRow(vendor) {
   const row = document.createElement("div");
@@ -795,24 +807,89 @@ function vendorRow(vendor) {
   const head = document.createElement("div");
   head.className = "head";
   head.append(field("Name", "name", "work", null), remove);
+
+  // The key: where it is kept, then the pasted key or the reference.
+  const storeId = `vendor-${number}-store`;
+  const storeWrap = document.createElement("div");
+  const storeLabel = document.createElement("label");
+  storeLabel.htmlFor = storeId;
+  storeLabel.textContent = "Key kept in";
+  const store = document.createElement("select");
+  store.id = storeId;
+  store.dataset.role = "store";
+  const options = [["keychain", "macOS Keychain"], ["bitwarden", "Bitwarden"]];
+  if (storeOf(vendor.api_key) === "other") options.push(["other", "Other reference"]);
+  for (const [value, label] of options) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    store.append(option);
+  }
+  store.value = storeOf(vendor.api_key);
+  storeWrap.append(storeLabel, store);
+
+  const keyId = `vendor-${number}-key`;
+  const keyWrap = document.createElement("div");
+  const keyLabel = document.createElement("label");
+  keyLabel.htmlFor = keyId;
+  const key = document.createElement("input");
+  key.id = keyId;
+  key.dataset.role = "key";
+  key.autocomplete = "off";
+  key.spellcheck = false;
+  const keyHint = document.createElement("p");
+  keyHint.className = "hint";
+  keyWrap.append(keyLabel, key, keyHint);
+  // What the reference field held before switching to the Keychain and back.
+  let reference = store.value === "keychain" ? "" : vendor.api_key;
+  const show = () => {
+    if (store.value === "keychain") {
+      keyLabel.textContent = "Key";
+      key.type = "password";
+      key.value = "";
+      key.placeholder = vendor.key_stored ? "Stored. Paste a new key to replace it" : "Paste the key";
+      keyHint.textContent = "Kept in the macOS Keychain, never in the config file.";
+    } else {
+      keyLabel.textContent = "Key reference";
+      key.type = "text";
+      key.value = reference;
+      key.placeholder = "bitwarden://<item name>/password";
+      keyHint.textContent = "Where the key is in your vault, never the key itself.";
+    }
+  };
+  store.addEventListener("change", () => {
+    if (key.type === "text") reference = key.value;
+    show();
+  });
+  show();
+
   row.append(
     head,
-    field("Gateway URL", "base_url", "https://<litellm-host>", "Starts with https://, or a reference such as bitwarden://<item>/uri."),
-    field("Key reference", "api_key", "bitwarden://<item name>/password", null),
+    field("Gateway URL", "base_url", "https://<gateway-host>", "Starts with https://, or a reference such as bitwarden://<item>/uri."),
+    storeWrap,
+    keyWrap,
   );
   return row;
 }
 
 $("add-vendor").addEventListener("click", () => {
-  const row = vendorRow({ name: "", base_url: "", api_key: "" });
+  const row = vendorRow(newVendor());
   $("vendors").append(row);
   markSettingsDirty();
   row.querySelector("input").focus();
 });
 
-const formVendors = () => [...$("vendors").querySelectorAll(".vendor")]
-  .map((row) => Object.fromEntries([...row.querySelectorAll("input")].map((input) => [input.dataset.key, input.value])))
-  .filter((vendor) => vendor.name.trim() || vendor.base_url.trim() || vendor.api_key.trim());
+// The vendors as the app expects them. A Keychain key's reference is its
+// vendor's name; a pasted key travels once, as new_key.
+const formVendors = () => [...$("vendors").querySelectorAll(".vendor")].map((row) => {
+  const name = row.querySelector('input[data-key="name"]').value;
+  const base_url = row.querySelector('input[data-key="base_url"]').value;
+  const store = row.querySelector('select[data-role="store"]').value;
+  const key = row.querySelector('input[data-role="key"]').value;
+  return store === "keychain"
+    ? { name, base_url, api_key: `keychain://${name.trim().toLowerCase()}`, new_key: key.trim() ? key : null }
+    : { name, base_url, api_key: key, new_key: null };
+}).filter((vendor) => vendor.name.trim() || vendor.base_url.trim() || vendor.new_key || !vendor.api_key.startsWith("keychain://") && vendor.api_key.trim());
 
 // Closing drops unsaved edits; the next open shows the saved settings.
 function closeSettings() {
@@ -831,6 +908,7 @@ $("settings").addEventListener("submit", (event) => { event.preventDefault(); sa
 
 async function saveSettings() {
   const settings = {
+    default_store: defaultStore(),
     vendors: formVendors(),
     egress_allow: hostLines($("egress").value),
     egress_private: hostLines($("egress-private").value),

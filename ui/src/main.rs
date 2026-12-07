@@ -604,13 +604,13 @@ async fn secrets_login(inner: Shared<'_>, server: String, form: LoginForm) -> Re
 #[tauri::command]
 fn get_settings(inner: Shared<'_>) -> Result<Settings, String> {
     config::write_default(&inner.home).map_err(text)?;
-    config::load(&inner.home).map(|config| Settings::of(&config)).map_err(text)
+    config::settings(&inner.home, &*sandcastle::secrets::stored_keys()).map_err(text)
 }
 
 /// Save the settings view. Every problem comes back at once, one per line.
 #[tauri::command]
 fn save_settings(inner: Shared<'_>, settings: Settings) -> Result<(), String> {
-    config::save_settings(&inner.home, &settings).map_err(text)?;
+    config::save_settings(&inner.home, &settings, &*sandcastle::secrets::stored_keys()).map_err(text)?;
     inner.forget_requirements();
     Ok(())
 }

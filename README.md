@@ -64,6 +64,16 @@ bw login --apikey
 unset BW_CLIENTID BW_CLIENTSECRET
 ```
 
+### Without Bitwarden (v0.5)
+
+Bitwarden is optional. By default (`[secrets] default = "keychain"`) a vendor's key lives only in the macOS Keychain: paste it in the app's settings, or
+
+```
+sandcastle key set work --url https://<gateway-host>
+```
+
+which asks for the key without showing it (or reads it from a pipe), stores it under the Keychain service "sandcastle keys" and writes `api_key = "keychain://work"` into the config. Nothing else to install, and no password at unlock. Settings > Key storage picks the default for new vendors; each vendor can use the other one. The Bitwarden steps below apply only if you choose Bitwarden.
+
 ### Login, unlock and the master password
 
 Bitwarden has two separate steps:
