@@ -13,6 +13,10 @@ let view = null;
 // The settings as last read or saved, to tell which hosts are new.
 let savedSettings = null;
 let selected = null;
+// At start, unlocking runs by itself when it needs no prompt: the firewall
+// service is on (or the app runs with --no-firewall) and every key is in the
+// Keychain. "pending" until the first status says whether it can.
+let autoUnlock = "pending";
 // The command that runs: { kind, box } or null. The window is inert meanwhile.
 let busy = null;
 // The box whose deletion waits for a confirmation, or null.
@@ -223,10 +227,15 @@ function render() {
     drawnRequirements = requirements;
   }
   $("unlock").hidden = current.unlocked || blocked || elsewhere;
-  $("password-row").hidden = !current.needs_password;
+  // Starting by itself: no form, only what happens.
+  const starting = autoUnlock !== "done";
+  $("unlock-title").textContent = starting ? "Starting sandcastle" : "Unlock sandcastle";
+  $("unlock-intro").hidden = starting;
+  $("unlock-button").hidden = starting;
+  $("password-row").hidden = !current.needs_password || starting;
   const serviceOn = current.service === "on";
-  $("sudo-hint").hidden = !current.firewall || unlocking || serviceOn;
-  $("service-hint").hidden = !current.firewall || unlocking || serviceOn || current.service === "unavailable";
+  $("sudo-hint").hidden = !current.firewall || unlocking || serviceOn || starting;
+  $("service-hint").hidden = !current.firewall || unlocking || serviceOn || current.service === "unavailable" || starting;
   $("step-2-title").textContent = serviceOn ? "Firewall: the firewall service, no prompt" : "Firewall: Touch ID or macOS password";
   $("step-3-title").textContent = current.needs_password ? "Vault: read the LLM keys" : "LLM keys from the macOS Keychain";
   renderService(working);
@@ -1004,5 +1013,19 @@ $("fetch").addEventListener("click", () => run(
   },
 ));
 
-refresh();
+async function start() {
+  await refresh();
+  const noPrompt = !current.unlocked
+    && current.requirements.every((requirement) => requirement.met)
+    && !current.needs_password
+    && (current.service === "on" || !current.firewall);
+  if (noPrompt) {
+    autoUnlock = "running";
+    await run({ busy: "Starting.", failed: "Could not unlock", kind: "unlock" }, () => invoke("unlock", { password: "" }));
+  }
+  autoUnlock = "done";
+  render();
+}
+
+start();
 setInterval(refresh, 5000);
