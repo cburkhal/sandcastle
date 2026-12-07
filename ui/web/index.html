@@ -203,6 +203,16 @@
       <p id="push-mode-text" class="hint"></p>
       <p id="push-warning" class="problem" hidden>Without review, CI that runs on pushes runs the agent's code with the secrets its workflows have.</p>
 
+      <div id="merge-part">
+        <h2 id="merge-title">After publishing</h2>
+        <div id="merge" class="segments" role="group" aria-labelledby="merge-title">
+          <button data-merge="false" aria-pressed="false">Leave the branch</button>
+          <button data-merge="true" aria-pressed="false">Pull request, merge when checks pass</button>
+        </div>
+        <p id="merge-text" class="hint"></p>
+        <p id="merge-warning" class="problem" hidden>The agent's code reaches the default branch without your review: the repository's required checks are the only gate.</p>
+      </div>
+
       <div id="box-vendor-part">
         <h2 id="box-vendor-title">Vendor</h2>
         <div id="box-vendor" class="segments" role="group" aria-labelledby="box-vendor-title"></div>

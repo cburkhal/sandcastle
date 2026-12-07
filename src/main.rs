@@ -106,6 +106,15 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// Show or set whether a published branch gets a pull request that
+    /// GitHub merges once its required checks pass (needs `gh` logged in)
+    Merge {
+        /// on or off. Without: show the setting
+        setting: Option<String>,
+        /// A directory inside the repo
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Show or change the hosts this box may reach on top of `[egress] allow`.
     /// Changes apply at the next start of the box
     Hosts {
@@ -176,6 +185,7 @@ fn run(cli: Cli) -> Result<()> {
             push(&cx, &path, branch.as_deref(), repo.as_deref(), review, deny)
         }
         Command::PushMode { mode, path } => push_mode(&cx, &path, mode.as_deref()),
+        Command::Merge { setting, path } => merge(&cx, &path, setting.as_deref()),
         Command::Hosts { action, hosts, private, path } => box_hosts(&cx, &path, action.as_deref(), &hosts, private),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
         Command::ForgetKeys | Command::FirewallService => unreachable!("handled above"),
@@ -253,9 +263,28 @@ fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, repo: Option<&st
         return Ok(());
     }
     let published = push::approve(cx, &root, repo, branch)?;
-    println!("Published {branch} as {} on {}.", published.branch, published.remote);
-    if !published.output.is_empty() {
-        println!("{}", published.output);
+    println!("{}", published.report(&push::label(repo, branch)));
+    Ok(())
+}
+
+fn merge(cx: &App, path: &std::path::Path, setting: Option<&str>) -> Result<()> {
+    let name = state::box_name(&state::find_box(cx.home, path)?.0);
+    let on = match setting {
+        None => {
+            println!("{}", if push::merging(cx.home, &name)? { "on" } else { "off" });
+            return Ok(());
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(other) => bail!("unknown setting \"{other}\" (on, off)"),
+    };
+    push::set_merging(cx.home, &name, on)?;
+    if on {
+        println!("A published branch gets a pull request to the default branch, merged by GitHub once its required checks pass.");
+        println!("Needs the GitHub CLI logged in on this Mac (gh auth login). Without required checks the pull request waits for you.");
+        println!("WARNING: the agent's code then reaches the default branch without your review; the required checks are the only gate.");
+    } else {
+        println!("Published branches get no pull request from sandcastle.");
     }
     Ok(())
 }

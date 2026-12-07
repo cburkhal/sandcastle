@@ -714,6 +714,16 @@ function renderPublishing(box, working) {
   $("push-mode-text").textContent = PUSH_MODE_TEXT[box.push_mode] || "";
   $("push-warning").hidden = box.push_mode !== "always";
 
+  $("merge-part").hidden = box.push_mode === "off";
+  for (const button of document.querySelectorAll("#merge button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.merge === String(box.merge)));
+    button.disabled = working;
+  }
+  $("merge-text").textContent = box.merge
+    ? "This Mac opens a pull request from sandcastle/<branch> to the default branch and turns on GitHub's auto-merge. Needs the GitHub CLI logged in (gh auth login). Without required checks on the default branch the pull request waits for you."
+    : "The branch stays as sandcastle/<branch>; you open a pull request yourself.";
+  $("merge-warning").hidden = !box.merge;
+
   $("waiting").hidden = box.requests.length === 0;
   $("requests").replaceChildren(...box.requests.map((request) => {
     const item = document.createElement("li");
@@ -794,6 +804,16 @@ for (const button of document.querySelectorAll("#push-mode button")) {
     if (!box || button.dataset.mode === box.push_mode) return;
     run({ busy: "Saving.", failed: "Could not change the setting", kind: "mode" },
       () => invoke("set_push_mode", { name: box.name, mode: button.dataset.mode }));
+  });
+}
+
+for (const button of document.querySelectorAll("#merge button")) {
+  button.addEventListener("click", () => {
+    const box = current.boxes.find((b) => b.name === selected);
+    const on = button.dataset.merge === "true";
+    if (!box || on === box.merge) return;
+    run({ busy: "Saving.", failed: "Could not change the setting", kind: "mode" },
+      () => invoke("set_box_merge", { name: box.name, on }));
   });
 }
 

@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use super::git::{self, Source, REMOTE};
 use super::lifecycle::App;
 use super::state::{self, PushMode};
+use crate::forge::{self, Proposal};
 use crate::relay::log::Log;
 use crate::runtime::BoxState;
 
@@ -358,10 +359,17 @@ impl Gate {
                 if summary.drops > 0 {
                     return wait(Some(format!("it rewrites the published branch: {} published commit(s) dropped", summary.drops)));
                 }
-                let published = push_to_remote(host, branch)?;
+                let mut published = push_to_remote(host, branch)?;
                 dismiss(&self.home, &self.box_name, repo, branch)?;
                 self.log.line(&format!("push: published {what} as {} on {}", published.branch, published.remote));
-                Ok(Answer::Published(format!("Published as {} on the owner's remote.", published.branch)))
+                propose_merge(&self.home, &self.box_name, host, &summary, &mut published);
+                let mut answer = format!("Published as {} on the owner's remote.", published.branch);
+                if let Some(merge) = &published.merge {
+                    self.log.line(&format!("push: {}", merge.note));
+                    answer.push(' ');
+                    answer.push_str(&merge.note);
+                }
+                Ok(Answer::Published(answer))
             }
         }
     }
@@ -413,6 +421,55 @@ pub struct Published {
     /// What the remote said, for the owner: it often has a link to open a
     /// pull request.
     pub output: String,
+    /// The pull request opened for it, for a box with merging on.
+    pub merge: Option<Proposal>,
+}
+
+impl Published {
+    /// One text for the owner: where it went, what the remote said, and the
+    /// pull request.
+    pub fn report(&self, what: &str) -> String {
+        let mut text = format!("Published {what} as {} on {}.", self.branch, self.remote);
+        match &self.merge {
+            Some(merge) => text.push_str(&format!("\n{}", merge.note)),
+            None if !self.output.is_empty() => text.push_str(&format!("\n{}", self.output)),
+            None => {}
+        }
+        text
+    }
+}
+
+/// Whether the box's owner turned on merging after publishing.
+pub fn merging(home: &Path, box_name: &str) -> Result<bool> {
+    Ok(state::load(home, box_name)?.is_some_and(|record| record.merge))
+}
+
+/// Turn merging after publishing on or off for a box.
+pub fn set_merging(home: &Path, box_name: &str, on: bool) -> Result<()> {
+    state::update(home, box_name, |record| record.merge = on)
+}
+
+/// For a box with merging on: open the pull request for what was just
+/// published and turn on auto-merge. Never fails the publish.
+fn propose_merge(home: &Path, box_name: &str, repo: &Path, summary: &Summary, published: &mut Published) {
+    if !merging(home, box_name).unwrap_or(false) {
+        return;
+    }
+    let url = git(repo, &["remote", "get-url", &published.remote]).unwrap_or_default();
+    let subjects: Vec<&str> =
+        summary.commits.iter().map(|line| line.split_once(' ').map_or(line.as_str(), |(_, subject)| subject)).collect();
+    let title = match subjects.as_slice() {
+        [only] => only.to_string(),
+        _ => summary.branch.clone(),
+    };
+    let mut body = format!("Published by sandcastle from the agent's branch `{}`.\n", summary.branch);
+    if !subjects.is_empty() {
+        body.push_str("\nNew commits:\n");
+        for subject in subjects.iter().rev() {
+            body.push_str(&format!("- {subject}\n"));
+        }
+    }
+    published.merge = Some(forge::propose(repo, url.trim(), &published.branch, &title, &body));
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -541,7 +598,7 @@ fn push_to_remote(repo: &Path, branch: &str) -> Result<Published> {
     if !output.status.success() {
         bail!("git push to {remote} failed: {said}");
     }
-    Ok(Published { remote, branch: published, output: said })
+    Ok(Published { remote, branch: published, output: said, merge: None })
 }
 
 /// The repo of the box's folder `root` that `repo` names: a folder name in
@@ -590,9 +647,10 @@ pub fn approve(cx: &App, path: &Path, repo: Option<&str>, branch: &str) -> Resul
     let (name, source) = running_box(cx, path, repo)?;
     let host = source.host_repo();
     git::fetch_with(host, &git::upload_pack_command(cx, &name, &source))?;
-    summarize(host, branch)?;
-    let published = push_to_remote(host, branch)?;
+    let summary = summarize(host, branch)?;
+    let mut published = push_to_remote(host, branch)?;
     dismiss(cx.home, &name, source.name.as_deref(), branch)?;
+    propose_merge(cx.home, &name, host, &summary, &mut published);
     Ok(published)
 }
 

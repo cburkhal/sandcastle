@@ -331,6 +331,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let last = state::load(cx.home, &name)?;
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
+    let merge = last.as_ref().is_some_and(|record| record.merge);
     let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
     let private_hosts = last.as_ref().map(|record| record.private_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
@@ -361,6 +362,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         image_digest,
         ui_port,
         push: push_mode,
+        merge,
         vendor,
         extra_hosts,
         private_hosts,

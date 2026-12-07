@@ -284,6 +284,8 @@ struct BoxView {
     running: bool,
     /// "off", "ask" or "always": what `git push` in the box leads to.
     push_mode: &'static str,
+    /// Whether a published branch gets a pull request that merges by itself.
+    merge: bool,
     /// Branches the agent asked to publish and the owner has not decided on.
     requests: Vec<push::Request>,
     /// The vendor the box uses; `None` for a box from before vendors.
@@ -428,6 +430,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             has_terminal: agent.terminal().is_some(),
             running,
             push_mode: record.push.name(),
+            merge: record.merge,
             // A broken request file must not hide the box.
             requests: push::pending(&inner.home, &record.name).unwrap_or_default(),
             vendor: record.vendor,
@@ -831,8 +834,13 @@ async fn review_push(inner: Shared<'_>, name: String, repo: Option<String>, bran
 async fn approve_push(inner: Shared<'_>, name: String, repo: Option<String>, branch: String) -> Result<String, String> {
     let folder = running_repo(&inner, &name).await?;
     let published = push::approve(&inner.cx(), &folder, repo.as_deref(), &branch).map_err(text)?;
-    let what = push::label(repo.as_deref(), &branch);
-    Ok(format!("Published {what} as {} on {}.\n{}", published.branch, published.remote, published.output).trim().to_string())
+    Ok(published.report(&push::label(repo.as_deref(), &branch)))
+}
+
+/// Turn merging after publishing on or off for a box.
+#[tauri::command]
+async fn set_box_merge(inner: Shared<'_>, name: String, on: bool) -> Result<(), String> {
+    push::set_merging(&inner.home, &name, on).map_err(text)
 }
 
 /// Change the vendor of a stopped box; it applies at its next start.
@@ -951,7 +959,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, firewall_service, forget_keys, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_merge, set_box_vendor, set_box_hosts, retry_vendors, firewall_service, forget_keys, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {

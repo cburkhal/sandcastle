@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod core;
 pub mod firewall;
+pub mod forge;
 pub mod relay;
 pub mod runtime;
 pub mod secrets;

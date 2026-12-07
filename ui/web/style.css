@@ -54,7 +54,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 20px; 
 header, .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .actions { display: flex; gap: 8px; }
 .row > button, .row > .actions { flex: none; }
-#detail, #detail > section, form { display: flex; flex-direction: column; gap: 12px; }
+#detail, #detail > section, form, #merge-part, #box-vendor-part { display: flex; flex-direction: column; gap: 12px; }
+#merge-part[hidden], #box-vendor-part[hidden] { display: none; }
 #detail { gap: 24px; }
 [hidden] { display: none !important; }
 form { max-width: 460px; }

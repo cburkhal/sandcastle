@@ -25,6 +25,10 @@ pub struct BoxRecord {
     /// Lives here, on the host: a repo must not widen its own access.
     #[serde(default)]
     pub push: PushMode,
+    /// After publishing, open a pull request to the default branch and let
+    /// GitHub merge it once its required checks pass (`crate::forge`).
+    #[serde(default)]
+    pub merge: bool,
     /// The config's vendor the box's model requests go to. `None` for boxes
     /// from before vendors: they use the only vendor there is.
     #[serde(default)]
@@ -264,6 +268,7 @@ mod tests {
             image_digest: String::new(),
             ui_port: None,
             push: PushMode::Ask,
+            merge: false,
             vendor: None,
             extra_hosts: Vec::new(),
             private_hosts: Vec::new(),
@@ -284,6 +289,7 @@ mod tests {
             image_digest: "sha256:x".into(),
             ui_port: None,
             push: PushMode::Ask,
+            merge: false,
             vendor: Some("work".into()),
             extra_hosts: vec!["pypi.org".into()],
             private_hosts: vec!["pi.example.ts.net:8443".into()],
