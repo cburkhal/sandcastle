@@ -90,5 +90,9 @@ mod macos {
             }
             Ok(accounts.len())
         }
+
+        fn count(&self) -> usize {
+            accounts(None).len()
+        }
     }
 }

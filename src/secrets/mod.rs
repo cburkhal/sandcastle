@@ -60,6 +60,8 @@ pub trait KeyCache: Send + Sync {
     fn forget(&self, reference: &str);
     /// Remove every cached value; returns how many there were.
     fn forget_all(&self) -> Result<usize>;
+    /// How many values are cached. Reads no value, so it never asks.
+    fn count(&self) -> usize;
 }
 
 /// No cache: every session reads from the store.
@@ -76,6 +78,9 @@ impl KeyCache for NoCache {
     fn forget(&self, _: &str) {}
     fn forget_all(&self) -> Result<usize> {
         Ok(0)
+    }
+    fn count(&self) -> usize {
+        0
     }
 }
 
@@ -198,6 +203,9 @@ pub(crate) mod tests {
             let count = map.len();
             map.clear();
             Ok(count)
+        }
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().len()
         }
     }
 

@@ -542,7 +542,12 @@ function renderService(working) {
   $("service-on").hidden = state !== "off";
   $("service-settings").hidden = state !== "needs_approval";
   $("service-off").hidden = state !== "on" && state !== "needs_approval";
-  for (const id of ["service-on", "service-settings", "service-off", "forget-keys"]) $(id).disabled = working;
+  for (const id of ["service-on", "service-settings", "service-off"]) $(id).disabled = working;
+  const keys = current.saved_keys || 0;
+  $("saved-keys").textContent = keys === 0
+    ? "Saved keys: none. The next unlock asks for your Bitwarden master password and saves the keys it reads."
+    : `Saved keys: ${keys} from your Bitwarden vault, in the macOS Keychain.`;
+  $("forget-keys").disabled = working || keys === 0;
 }
 
 for (const [id, action, busyText] of [
@@ -562,12 +567,12 @@ for (const [id, action, busyText] of [
 }
 
 $("forget-keys").addEventListener("click", () => run(
-  { busy: "Removing the stored keys.", failed: "Could not remove the stored keys", kind: "keys" },
+  { busy: "Removing the saved keys.", failed: "Could not remove the saved keys", kind: "keys" },
   async () => {
     const count = await invoke("forget_keys");
     addNotices([count === 0
-      ? "No keys were stored in the macOS Keychain."
-      : `Removed ${count} stored key${count === 1 ? "" : "s"} from the macOS Keychain. The next unlock reads them from your vault, with the master password.`]);
+      ? "No keys were saved in the macOS Keychain."
+      : `Removed ${count} saved key${count === 1 ? "" : "s"} from the macOS Keychain. Your vault is unchanged; the next unlock asks for the master password once.`]);
   },
 ));
 

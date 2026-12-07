@@ -4,7 +4,19 @@
 //! bundle's CLI as root once the owner allows it in System Settings. After
 //! that, unlocking needs no admin prompt.
 
+use std::path::PathBuf;
+
 use serde::Serialize;
+
+const PLIST: &str = "io.github.cburkhal.sandcastle.firewall.plist";
+
+/// The service's plist in this bundle: `Contents/Library/LaunchDaemons`,
+/// next to `Contents/MacOS` where the app runs from.
+fn bundled_plist() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    Some(contents.join("Library/LaunchDaemons").join(PLIST)).filter(|plist| plist.is_file())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +43,7 @@ mod imp {
     #[link(name = "ServiceManagement", kind = "framework")]
     extern "C" {}
 
-    const PLIST: &str = "io.github.cburkhal.sandcastle.firewall.plist";
+    use super::PLIST;
 
     fn service() -> Retained<AnyObject> {
         let name = NSString::from_str(PLIST);
@@ -42,11 +54,13 @@ mod imp {
     pub fn state() -> State {
         // SAFETY: `status` is a documented property of type SMAppServiceStatus (NSInteger).
         let status: isize = unsafe { msg_send![&*service(), status] };
+        // 0 not registered, 1 enabled, 2 requires approval, 3 not found.
+        // macOS answers "not found" for a daemon that was never registered,
+        // not only for a missing plist, so 3 is off here; whether the plist
+        // is in the bundle is checked separately (`super::state`).
         match status {
             1 => State::On,
             2 => State::NeedsApproval,
-            // 3: not found, the plist is not in this bundle.
-            3 => State::Unavailable,
             _ => State::Off,
         }
     }
@@ -91,10 +105,10 @@ mod imp {
     pub fn open_settings() {}
 }
 
-/// The service's state. A development build without the CLI in its bundle
-/// has none.
+/// The service's state. A build without the CLI or the plist in its bundle
+/// (a development build) has none.
 pub fn state() -> State {
-    if crate::bundled_cli().is_none() {
+    if crate::bundled_cli().is_none() || bundled_plist().is_none() {
         return State::Unavailable;
     }
     imp::state()

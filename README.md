@@ -79,7 +79,7 @@ How often you type it:
 - Once per terminal: `export BW_SESSION="$(bw unlock --raw)"`. Everything started from that terminal can then read the vault without asking. Convenient, but that includes any other program you run there.
 - Never: possible only by storing the master password itself (Keychain plus `bw unlock --passwordenv`). Not recommended and not used here: it puts the key to the whole vault on disk, which the design avoids.
 
-What sandcastle does instead (v0.4.2): it keeps the LLM keys it read, not the master password, in the macOS Keychain (service "sandcastle key cache", one item per reference). The next `up` or unlock takes them from there and needs neither `bw` nor the master password. Bitwarden stays the source: a key is read from the vault when the Keychain has none, and a key the gateway refuses (401 or 403) is removed from the Keychain, so the next start reads the current one. `sandcastle forget-keys`, or Forget stored keys in the app's settings, removes them all. The Keychain lets the program that stored a key read it silently; the other one (the CLI reading what the app stored, or the reverse) gets macOS's "allow access" question once. `SANDCASTLE_NO_KEYCHAIN=1` turns the cache off for one command.
+What sandcastle does instead (v0.4.2): it keeps the LLM keys it read, not the master password, in the macOS Keychain (service "sandcastle key cache", one item per reference). The next `up` or unlock takes them from there and needs neither `bw` nor the master password. Bitwarden stays the source: a key is read from the vault when the Keychain has none, and a key the gateway refuses (401 or 403) is removed from the Keychain, so the next start reads the current one. `sandcastle forget-keys`, or Remove saved keys in the app's settings, removes them all. The Keychain lets the program that stored a key read it silently; the other one (the CLI reading what the app stored, or the reverse) gets macOS's "allow access" question once. `SANDCASTLE_NO_KEYCHAIN=1` turns the cache off for one command.
 
 ## Put the LiteLLM key into Bitwarden
 
@@ -233,7 +233,7 @@ sandcastle hosts remove pypi.org
 sandcastle hosts add api.example.org:8843   # a port other than 443
 ```
 
-Each added host is a way out for data from that box. An entry without a port means 443; `host:port` allows that one port (v0.4.3), here and in `[egress] allow`. The box reaches every entry through the relay as an opaque tunnel, so the service must speak HTTPS (or another protocol over TLS) for the traffic to be encrypted; plain `http://` is not proxied.
+Each added host is a way out for data from that box. An entry without a port means 443; `host:port` allows that one port (v0.4.2), here and in `[egress] allow`. The box reaches every entry through the relay as an opaque tunnel, so the service must speak HTTPS (or another protocol over TLS) for the traffic to be encrypted; plain `http://` is not proxied.
 
 ### Letting the agent push
 

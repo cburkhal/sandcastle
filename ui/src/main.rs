@@ -335,6 +335,8 @@ struct Status {
     vendor_failures: Vec<VendorFailure>,
     /// The firewall service: on, waiting for approval, off, or not in this build.
     service: service::State,
+    /// How many vault keys the macOS Keychain holds a copy of.
+    saved_keys: usize,
 }
 
 #[tauri::command]
@@ -439,6 +441,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         vendors,
         vendor_failures,
         service: service::state(),
+        saved_keys: sandcastle::secrets::key_cache().count(),
     })
 }
 

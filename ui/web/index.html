@@ -88,7 +88,7 @@
     <fieldset>
       <legend>Hosts boxes may reach</legend>
       <div>
-        <label for="egress">One host per line, exact names. Add <code>:port</code> for a port other than 443.</label>
+        <label for="egress">One host per line, exact names. Add <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
         <textarea id="egress" rows="5" spellcheck="false" aria-describedby="egress-hint egress-warning"></textarea>
         <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
         <p id="egress-warning" class="warning" hidden></p>
@@ -119,9 +119,10 @@
         </div>
       </div>
       <div>
-        <p class="hint">LLM keys read from your vault are kept in the macOS Keychain, so the next unlock needs no master password. A key the gateway refuses is removed there and read from the vault again.</p>
+        <p id="saved-keys"></p>
+        <p class="hint">So that unlocking does not ask for your Bitwarden master password, sandcastle saves a copy of each LLM key it reads from your vault in the macOS Keychain (shown in Keychain Access as "sandcastle key cache"). A copy the gateway refuses is replaced from the vault. Removing the copies changes nothing in your vault: the next unlock asks for the master password once and saves them again.</p>
         <div class="actions">
-          <button id="forget-keys" type="button">Forget stored keys</button>
+          <button id="forget-keys" type="button">Remove saved keys</button>
         </div>
       </div>
     </fieldset>
@@ -203,7 +204,7 @@
       </div>
 
       <h2>Extra hosts for this box</h2>
-      <label for="box-hosts">On top of the hosts in Settings. One per line, exact names, <code>:port</code> for a port other than 443.</label>
+      <label for="box-hosts">On top of the hosts in Settings. One per line, exact names, <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
       <textarea id="box-hosts" rows="3" spellcheck="false" aria-describedby="box-hosts-warning"></textarea>
       <p id="box-hosts-warning" class="warning" hidden></p>
       <div class="row">
