@@ -324,6 +324,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
     let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
+    let private_hosts = last.as_ref().map(|record| record.private_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
     // The chat's port: the one from the last start if it is still free, so
     // the browser sees the same site again. Fixed before the box starts.
@@ -354,11 +355,15 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         push: push_mode,
         vendor,
         extra_hosts,
+        private_hosts,
         agent: Some(kind.clone()),
     };
     let mut global = session.config.egress.allow.clone();
     global.extend(agent.hosts().iter().map(|host| host.to_string()));
-    let allow = allowed_hosts(&global, &record.extra_hosts);
+    let public = allowed_hosts(&global, &record.extra_hosts);
+    let private = allowed_hosts(&session.config.egress.private, &record.private_hosts);
+    // Everything the box may reach, for the agent's instructions and the app.
+    let allow = allowed_hosts(&public, &private);
     state::save(cx.home, &record)?;
     // A stopped leftover from a crashed run would block the name.
     cx.runtime.remove(&name)?;
@@ -373,6 +378,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     // The read-only config mount: the agent's configuration with the
     // instructions every chat starts with, and the Git helper for `git push`.
     let instructions = push::instructions(&sources, &allow, agent.login().is_some());
+    let egress_hosts = (public, private);
     let llm_url = llm.as_ref().map(|_| format!("http://{gateway}:{LLM_PORT}/v1"));
     for file in agent.config(llm_url.as_deref(), &models, &instructions) {
         fs::write(box_dir.join("config").join(file.name), file.content)?;
@@ -399,7 +405,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
 
     let mut tasks = Vec::new();
     let served = serve(
-        cx, session, agent, &record, &allow, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
+        cx, session, agent, &record, &egress_hosts, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
         &sources, &mut tasks,
     )
     .await;
@@ -438,7 +444,7 @@ async fn serve(
     session: &Session,
     agent: &dyn Agent,
     record: &BoxRecord,
-    allow: &[String],
+    (public, private): &(Vec<String>, Vec<String>),
     gateway: IpAddr,
     subnet: &str,
     llm: Option<Arc<LlmRelay>>,
@@ -485,7 +491,7 @@ async fn serve(
     // Bound last: the agent waits for this port, so everything else is ready by then.
     let egress_listener = relay::bind_on_gateway(SocketAddr::new(gateway, EGRESS_PORT), wait).await?;
     // Only the box may use them; the host sees the box's own address (spike item 1).
-    let egress = Arc::new(Egress::new(allow, Some(box_ip), log.clone()));
+    let egress = Arc::new(Egress::new(public, private, Some(box_ip), log.clone()));
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
 
     // `git push` in the box arrives here; the gate decides by the box's mode.
