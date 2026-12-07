@@ -26,6 +26,21 @@ jobs:
     steps:
       # renovate: datasource=github-tags depName=actions/checkout
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag matches the version
+        # A tag on the wrong commit (for example before the release PR was
+        # merged) would publish old code under the new name. Checked first,
+        # so it fails in seconds instead of after the build.
+        if: github.ref_type == 'tag'
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cli="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          app="$(sed -n 's/^version = "\(.*\)"$/\1/p' ui/Cargo.toml | head -1)"
+          bundle="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' ui/tauri.conf.json | head -1)"
+          echo "tag $tag, Cargo.toml $cli, ui/Cargo.toml $app, ui/tauri.conf.json $bundle"
+          if [ "$cli" != "$tag" ] || [ "$app" != "$tag" ] || [ "$bundle" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in the code. Delete the tag, merge the release PR, and tag the merge commit."
+            exit 1
+          fi
       - name: Unit tests
         # In release mode, so the build below reuses the compiled dependencies
         # instead of compiling them a second time. Local runs stay in debug.
