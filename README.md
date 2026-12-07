@@ -230,9 +230,10 @@ Every box may reach the hosts in `[egress] allow`. A box can get more, only for 
 sandcastle hosts                      # both lists
 sandcastle hosts add pypi.org files.pythonhosted.org
 sandcastle hosts remove pypi.org
+sandcastle hosts add api.example.org:8843   # a port other than 443
 ```
 
-Each added host is a way out for data from that box.
+Each added host is a way out for data from that box. An entry without a port means 443; `host:port` allows that one port (v0.4.3), here and in `[egress] allow`. The box reaches every entry through the relay as an opaque tunnel, so the service must speak HTTPS (or another protocol over TLS) for the traffic to be encrypted; plain `http://` is not proxied.
 
 ### Letting the agent push
 

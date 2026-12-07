@@ -109,7 +109,7 @@ enum Command {
     /// Show or change the hosts this box may reach on top of `[egress] allow`.
     /// Changes apply at the next start of the box
     Hosts {
-        /// add or remove, followed by host names. Without: show the lists
+        /// add or remove, followed by host names (`host:port` for a port other than 443). Without: show the lists
         action: Option<String>,
         hosts: Vec<String>,
         /// A directory inside the repo

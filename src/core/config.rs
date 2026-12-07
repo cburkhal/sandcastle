@@ -28,7 +28,8 @@ kind = "bitwarden"
 # base_url = "https://<litellm-host>"
 # api_key  = "bitwarden://<item>/password"
 
-# Hosts the box may open HTTPS connections to, through the relay. Exact names.
+# Hosts the box may open HTTPS connections to, through the relay. Exact names;
+# "host:8443" for a port other than 443.
 [egress]
 allow = ["registry.npmjs.org", "github.com", "codeload.github.com"]
 
@@ -122,6 +123,9 @@ pub fn parse(text: &str) -> Result<Config> {
     if let Some(name) = config.vendors.keys().find(|name| !is_vendor_name(name)) {
         bail!("vendor name \"{name}\": use lower-case letters, digits and hyphens, up to 32");
     }
+    if let Some(entry) = config.egress.allow.iter().find(|entry| allow_entry(entry).is_none()) {
+        bail!("[egress] allow: \"{entry}\" {NOT_AN_ENTRY}");
+    }
     Ok(config)
 }
 
@@ -192,6 +196,8 @@ impl Settings {
         let mut allow: Vec<String> = Vec::new();
         for host in &self.egress_allow {
             let host = host.trim().to_ascii_lowercase();
+            // Kept as typed when invalid, so `problems` can name it.
+            let host = canonical_entry(&host).unwrap_or(host);
             if !host.is_empty() && !allow.contains(&host) {
                 allow.push(host);
             }
@@ -244,8 +250,8 @@ impl Settings {
             }
         }
         for host in &self.egress_allow {
-            if !is_host_name(host) {
-                problems.push(format!("\"{host}\" is not an exact host name such as registry.npmjs.org (no scheme, port, path or wildcard)."));
+            if allow_entry(host).is_none() {
+                problems.push(format!("\"{host}\" {NOT_AN_ENTRY}"));
             }
         }
         if self.cpus == 0 {
@@ -259,19 +265,48 @@ impl Settings {
     }
 }
 
-/// Trim, lowercase and dedupe a list of hosts; refuse anything that is not
-/// an exact host name.
+/// Trim, lowercase and dedupe a list of allowlist entries; refuse anything
+/// that is not an exact host name with an optional port.
 pub fn clean_hosts<S: AsRef<str>>(hosts: &[S]) -> Result<Vec<String>> {
     let mut clean: Vec<String> = Vec::new();
     for host in hosts.iter().map(|host| host.as_ref().trim().to_ascii_lowercase()).filter(|host| !host.is_empty()) {
-        if !is_host_name(&host) {
-            bail!("\"{host}\" is not an exact host name such as pypi.org (no scheme, port, path or wildcard).");
-        }
+        let Some(host) = canonical_entry(&host) else {
+            bail!("\"{host}\" {NOT_AN_ENTRY}");
+        };
         if !clean.contains(&host) {
             clean.push(host);
         }
     }
     Ok(clean)
+}
+
+const NOT_AN_ENTRY: &str =
+    "is not an exact host name such as pypi.org, or one with a port such as example.org:8443 (no scheme, path or wildcard).";
+
+/// The port of an allowlist entry without one.
+pub const HTTPS_PORT: u16 = 443;
+
+/// An allowlist entry: an exact host name, optionally with a port
+/// (`example.org:8443`). Without one the port is 443. The box reaches every
+/// entry through a CONNECT tunnel, so the traffic is whatever the box sends
+/// (normally TLS); the proxy only controls where it goes.
+pub fn allow_entry(entry: &str) -> Option<(&str, u16)> {
+    let (host, port) = match entry.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (host, port.parse::<u16>().ok().filter(|port| *port != 0)?)
+        }
+        None => (entry, HTTPS_PORT),
+    };
+    is_host_name(host).then_some((host, port))
+}
+
+/// The one way to write an entry: `host` for port 443, `host:port` otherwise.
+fn canonical_entry(entry: &str) -> Option<String> {
+    let (host, port) = allow_entry(entry)?;
+    Some(if port == HTTPS_PORT { host.to_string() } else { format!("{host}:{port}") })
 }
 
 /// A DNS name with at least two labels: letters, digits and inner hyphens.
@@ -477,7 +512,8 @@ mod tests {
         assert!(pasted.contains("never the key itself"), "{pasted}");
         assert!(!pasted.contains("sk-the-actual-key"), "the key is never repeated");
 
-        for host in ["*.example.org", "https://example.org", "example.org:443", "localhost", "exa_mple.org", "-a.org"] {
+        for host in ["*.example.org", "https://example.org", "example.org:", "example.org:0", "example.org:65536",
+            "example.org:+80", "example.org:8443/x", "localhost", "localhost:8443", "exa_mple.org", "-a.org"] {
             let mut s = settings("", "");
             s.egress_allow = vec![host.into()];
             assert!(!ok(&s), "{host} must be refused");
@@ -486,6 +522,21 @@ mod tests {
         s.cpus = 0;
         s.memory = "4 GB".into();
         assert_eq!(s.problems("bitwarden").len(), 2);
+    }
+
+    #[test]
+    fn allowlist_entries_may_name_a_port() {
+        assert_eq!(allow_entry("example.org"), Some(("example.org", 443)));
+        assert_eq!(allow_entry("example.org:8843"), Some(("example.org", 8843)));
+        assert_eq!(allow_entry("example.org:65535"), Some(("example.org", 65535)));
+        assert_eq!(
+            clean_hosts(&["Example.ORG:443", "example.org", "example.org:08843", "example.org:8843"]).unwrap(),
+            ["example.org", "example.org:8843"]
+        );
+        assert!(clean_hosts(&["example.org:http"]).is_err());
+        let base = "[runtime]\nkind = \"apple-container\"\n[egress]\nallow = ";
+        assert!(parse(&format!("{base}[\"example.org:8843\"]\n")).is_ok());
+        assert!(parse(&format!("{base}[\"https://example.org\"]\n")).is_err());
     }
 
     #[test]
