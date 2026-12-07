@@ -158,6 +158,14 @@ pub fn allowed_hosts(global: &[String], extra: &[String]) -> Vec<String> {
     all
 }
 
+/// What a box may reach: public hosts (the config's allowlist, the agent's
+/// own hosts, the box's extra hosts) and hosts on the owner's network.
+pub fn box_hosts(config: &Config, agent: &dyn Agent, record: &BoxRecord) -> (Vec<String>, Vec<String>) {
+    let mut global = config.egress.allow.clone();
+    global.extend(agent.hosts().iter().map(|host| host.to_string()));
+    (allowed_hosts(&global, &record.extra_hosts), allowed_hosts(&config.egress.private, &record.private_hosts))
+}
+
 /// A box that is up, with its relay. Stop it with [`RunningBox::stop`].
 pub struct RunningBox {
     pub name: String,
@@ -283,8 +291,12 @@ pub fn terminal(cx: &App, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Start the box for `plan` in `session`. Prompts for nothing.
-pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<RunningBox> {
+/// What a box start is doing, for a front end that shows it.
+pub type OnStep<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Start the box for `plan` in `session`. Prompts for nothing. `step` is told
+/// each stage as it begins.
+pub async fn start(cx: &App<'_>, session: &Session, plan: Plan, step: OnStep<'_>) -> Result<RunningBox> {
     let Plan { repo, agent: kind, vendor, sources, name, image_tag, image_digest, .. } = plan;
     let agent = cx.agent(Some(&kind))?;
     let box_dir = state::box_dir(cx.home, &name);
@@ -323,6 +335,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let last = state::load(cx.home, &name)?;
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
+    let merge = last.as_ref().map(|record| record.merge).unwrap_or_default();
     let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
     let private_hosts = last.as_ref().map(|record| record.private_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
@@ -347,21 +360,22 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     };
 
     // --- 2. Network and volumes. ---
+    step("Preparing network and volumes");
     let record = BoxRecord {
         name: name.clone(),
         repo,
         image_digest,
         ui_port,
         push: push_mode,
+        merge,
         vendor,
         extra_hosts,
         private_hosts,
         agent: Some(kind.clone()),
     };
-    let mut global = session.config.egress.allow.clone();
-    global.extend(agent.hosts().iter().map(|host| host.to_string()));
-    let public = allowed_hosts(&global, &record.extra_hosts);
-    let private = allowed_hosts(&session.config.egress.private, &record.private_hosts);
+    // Read now, not at unlock: Settings saved since then apply to this start.
+    let config = config::load(cx.home)?;
+    let (public, private) = box_hosts(&config, agent, &record);
     // Everything the box may reach, for the agent's instructions and the app.
     let allow = allowed_hosts(&public, &private);
     state::save(cx.home, &record)?;
@@ -387,12 +401,16 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     fs::create_dir_all(helper.parent().expect("the helper has a folder"))?;
     fs::write(&helper, push::helper_script(&gateway.to_string(), CONTROL_PORT))?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+    let fetcher = box_dir.join("config/bin").join(push::FETCH_NAME);
+    fs::write(&fetcher, push::fetch_script(&gateway.to_string(), CONTROL_PORT))?;
+    fs::set_permissions(&fetcher, fs::Permissions::from_mode(0o755))?;
 
     // --- 3. The box. From here on, failures must remove it again. ---
+    step("Starting the box");
     let password = relay::random_token(32)?;
     let spec = box_spec(
         agent,
-        &session.config,
+        &config,
         &record,
         &image_tag,
         &box_dir.join("config"),
@@ -406,7 +424,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let mut tasks = Vec::new();
     let served = serve(
         cx, session, agent, &record, &egress_hosts, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
-        &sources, &mut tasks,
+        &sources, &mut tasks, step,
     )
     .await;
     match served {
@@ -438,6 +456,16 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     }
 }
 
+/// The control port's answer for what the gate decided.
+fn reply(answer: Answer) -> (StatusCode, String) {
+    match answer {
+        Answer::Published(message) => (StatusCode::OK, message),
+        Answer::Queued(message) => (StatusCode::ACCEPTED, message),
+        Answer::Refused(message) => (StatusCode::FORBIDDEN, message),
+        Answer::Failed(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     cx: &App<'_>,
@@ -453,6 +481,7 @@ async fn serve(
     password: &str,
     sources: &[git::Source],
     tasks: &mut Vec<JoinHandle<()>>,
+    step: OnStep<'_>,
 ) -> Result<(Option<Arc<UiGateway>>, Option<SocketAddr>)> {
     let name = &record.name;
     let failed = |error: anyhow::Error| {
@@ -461,6 +490,7 @@ async fn serve(
     };
 
     // --- 4. Firewall rules, then the relay's box-side listeners. ---
+    step("Loading firewall rules and the relay");
     // The agent waits for the relay, so it starts only after the rules are in place.
     let box_ip = box_address(cx, name).await.map_err(failed)?;
     let wait = Duration::from_secs(20);
@@ -479,6 +509,7 @@ async fn serve(
         log.line(&format!("up: firewall rules loaded on {interface}"));
     }
     // The box's clone must exist before the agent starts in it.
+    step("Updating the box's clone");
     git::seed(cx, name, sources).map_err(failed)?;
 
     if let Some(llm) = llm {
@@ -495,14 +526,12 @@ async fn serve(
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
 
     // `git push` in the box arrives here; the gate decides by the box's mode.
-    let gate = push::Gate::new(cx, name, sources, log.clone());
+    // `sandcastle-fetch` too: the Mac fetches the owner's remote for it.
+    let gate = Arc::new(push::Gate::new(cx, name, sources, log.clone()));
+    let fetch_gate = gate.clone();
     let control = Arc::new(Control::new(
-        move |request| match gate.request(request) {
-            Answer::Published(message) => (StatusCode::OK, message),
-            Answer::Queued(message) => (StatusCode::ACCEPTED, message),
-            Answer::Refused(message) => (StatusCode::FORBIDDEN, message),
-            Answer::Failed(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
-        },
+        move |request| reply(gate.request(request)),
+        move |repo| reply(fetch_gate.fetch(repo)),
         log.clone(),
     ));
     tasks.push(tokio::spawn(http::serve(control_listener, Some(box_ip), log.clone(), move |request| {
@@ -510,6 +539,7 @@ async fn serve(
     })));
 
     // --- 5. The agent starts once the relay answers; then the UI gateway. ---
+    step("Waiting for the agent");
     let (Some(web), Some(ui_listener)) = (web, ui_listener) else {
         // No web UI to wait for. A logged-in agent that fails at once should
         // fail the start, with its output, not stop silently a moment later.
@@ -553,7 +583,7 @@ pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options
     for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| Some(vendor) != plan.vendor.as_ref()) {
         eprintln!("Note: vendor {vendor} is not usable in this session: {error}");
     }
-    let running = start(cx, &session, plan).await?;
+    let running = start(cx, &session, plan, &|_| {}).await?;
     let agent = cx.agent(Some(&running.agent))?;
 
     let url = running.open_url(cx)?;

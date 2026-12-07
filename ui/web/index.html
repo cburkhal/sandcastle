@@ -15,151 +15,28 @@
       <button id="add" class="icon" aria-label="Add a folder" disabled>+</button>
     </span>
   </div>
-  <p class="label">Boxes</p>
   <div id="boxes"></div>
   <section class="session">
-    <p class="label">Session</p>
-    <p id="session-state">Locked</p>
-    <p id="firewall-state"></p>
-    <button id="lock" hidden>Lock and stop all</button>
+    <div>
+      <p id="session-state">Locked</p>
+      <p id="firewall-state" class="hint"></p>
+    </div>
+    <button id="lock" hidden>Lock</button>
   </section>
 </nav>
 <main>
-  <div id="error" role="alert" hidden>
+  <!-- Shown from the first paint until the first status, so the window is never empty. -->
+  <section id="boot" class="center">
     <div>
-      <p id="error-title"></p>
-      <p id="error-detail"></p>
-    </div>
-    <button id="error-close">Dismiss</button>
-  </div>
-  <ul id="notices" role="status"></ul>
-  <p id="busy" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
-
-  <section id="vendor-failures" class="waiting" hidden>
-    <div>
-      <h2>Some vendors could not be read</h2>
-      <p>Boxes that use them cannot start; the others work as usual. If a reference is wrong, fix it in Settings first. Retry reads the vendors from Settings and every key again.</p>
-    </div>
-    <ul id="vendor-failure-list"></ul>
-    <div id="retry-password-row">
-      <label for="retry-password">Bitwarden master password</label>
-      <input id="retry-password" type="password" autocomplete="off">
-    </div>
-    <div class="actions">
-      <button id="vendor-retry" class="primary">Retry</button>
-      <button id="vendor-continue">Continue without them</button>
+      <img src="icon.svg" alt="" width="56" height="56">
+      <h1>Starting sandcastle</h1>
+      <p class="hint">Reading the state of your boxes.</p>
     </div>
   </section>
 
-  <form id="new-box" hidden novalidate>
-    <h1>New box</h1>
-    <p id="new-box-folder" class="mono"></p>
-    <h2 id="new-box-vendor-title">Runs with</h2>
-    <div id="new-box-vendors" class="segments" role="group" aria-labelledby="new-box-vendor-title"></div>
-    <p id="new-box-hint" class="hint">A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.</p>
-    <div class="actions">
-      <button class="primary" type="submit">Start box</button>
-      <button id="new-box-cancel" type="button">Cancel</button>
-    </div>
-  </form>
-
-  <section id="setup" hidden>
-    <div class="row">
-      <div>
-        <h1>Set up sandcastle</h1>
-        <p>These must be in place before sandcastle can unlock. Apple container installs with one button; other tools in Terminal: Copy and open Terminal, then paste. This list checks again every few seconds.</p>
-      </div>
-      <button id="check-again">Check again</button>
-    </div>
-    <ol id="requirements"></ol>
-  </section>
-
-  <form id="settings" hidden novalidate>
-    <div class="heading">
-      <h1>Settings</h1>
-      <p class="hint">Saved to ~/.config/sandcastle/config.toml. Other lines in that file stay as they are.</p>
-    </div>
-    <fieldset>
-      <legend>Vendors</legend>
-      <p class="hint">The LLM gateways the agent's model requests go to; each box uses one. The key reference says where the key is in your vault, never the key itself. Keys are read when you unlock.</p>
-      <div id="vendors"></div>
-      <button id="add-vendor" type="button">Add vendor</button>
-    </fieldset>
-    <fieldset>
-      <legend>Hosts boxes may reach</legend>
-      <div>
-        <label for="egress">One host per line, exact names. Add <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
-        <textarea id="egress" rows="5" spellcheck="false" aria-describedby="egress-hint egress-warning"></textarea>
-        <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
-        <p id="egress-warning" class="warning" hidden></p>
-      </div>
-      <div>
-        <label for="egress-private">Hosts on your own network (LAN, Tailscale), same form</label>
-        <textarea id="egress-private" rows="2" spellcheck="false" aria-describedby="egress-private-hint egress-private-warning"></textarea>
-        <p id="egress-private-hint" class="hint">Hosts above must have a public address, so a box cannot reach your network through them. Only hosts here may resolve to private or Tailscale addresses. The Mac itself stays out of reach.</p>
-        <p id="egress-private-warning" class="warning" hidden></p>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>Limits for each box</legend>
-      <div class="pair">
-        <div>
-          <label for="cpus">CPUs</label>
-          <input id="cpus" type="number" min="1" step="1">
-        </div>
-        <div>
-          <label for="memory">Memory</label>
-          <input id="memory" spellcheck="false" placeholder="4G">
-        </div>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>Unlocking</legend>
-      <div>
-        <p id="service-state"></p>
-        <p class="hint">With the firewall service on, unlocking needs no Touch ID or macOS password. macOS runs sandcastle's firewall part as root. It takes requests only from admin users of this Mac, and only a box's addresses: it writes the firewall rules itself, so it can confine a box and nothing else.</p>
-        <div class="actions">
-          <button id="service-on" type="button">Turn on</button>
-          <button id="service-settings" type="button">Open System Settings</button>
-          <button id="service-off" type="button">Turn off</button>
-        </div>
-      </div>
-      <div>
-        <p id="saved-keys"></p>
-        <p class="hint">So that unlocking does not ask for your Bitwarden master password, sandcastle saves a copy of each LLM key it reads from your vault in the macOS Keychain (shown in Keychain Access as "sandcastle key cache"). A copy the gateway refuses is replaced from the vault. Removing the copies changes nothing in your vault: the next unlock asks for the master password once and saves them again.</p>
-        <div class="actions">
-          <button id="forget-keys" type="button">Remove saved keys</button>
-        </div>
-      </div>
-    </fieldset>
-    <p id="settings-note" class="hint">Changes apply to boxes started after saving. A new or changed vendor takes effect at the next unlock, or after Retry.</p>
-    <div class="actions">
-      <button id="settings-save" class="primary" type="submit">Save</button>
-      <button id="settings-close" type="button">Close</button>
-    </div>
-  </form>
-
-  <form id="unlock" hidden>
-    <h1 id="unlock-title">Unlock sandcastle</h1>
-    <p id="unlock-intro">sandcastle asks once for what it needs. After that, boxes start and stop without prompts until you lock or quit.</p>
-    <ol id="steps" hidden>
-      <li id="step-1"><span class="mark" aria-hidden="true"></span><span>Apple container is running</span></li>
-      <li id="step-2"><span class="mark" aria-hidden="true"></span><span><strong id="step-2-title">Firewall: Touch ID or macOS password</strong><span class="hint">A box may reach only sandcastle's relay on this Mac.</span></span></li>
-      <li id="step-3"><span class="mark" aria-hidden="true"></span><span id="step-3-title">Vault: read the LLM key</span></li>
-    </ol>
-    <div id="password-row">
-      <label for="password">Bitwarden master password</label>
-      <input id="password" type="password" autocomplete="off" aria-describedby="password-problem">
-      <p id="password-problem" class="problem" hidden>Enter the Bitwarden master password.</p>
-      <p class="hint">Needed to read the LLM key. It is handed to the Bitwarden CLI once and not kept.</p>
-    </div>
-    <p id="sudo-hint" class="hint">After you press Unlock, macOS asks for Touch ID (sudo). Without Touch ID for sudo, a dialog asks for your macOS login password instead. It is needed to load firewall rules: a box may reach only sandcastle's relay on this Mac.</p>
-    <p id="service-hint" class="hint" hidden>To unlock without this prompt, turn on the firewall service in Settings (once).</p>
-    <button id="unlock-button" class="primary" type="submit">Unlock</button>
-  </form>
-
-  <section id="detail" hidden>
-    <header>
+  <!-- Fixed: the box or settings header with its tabs. -->
+  <header id="box-head" hidden>
+    <div class="top">
       <div>
         <h1 id="box-name"></h1>
         <p id="box-state" class="hint"></p>
@@ -167,81 +44,250 @@
       </div>
       <div class="actions">
         <button id="claude-login" class="decide" hidden>Log in to Claude</button>
+        <button id="box-start" class="primary" hidden>Start box</button>
         <button id="chat" class="primary">Open chat</button>
         <button id="claude-terminal" hidden>Claude in Terminal</button>
       </div>
-    </header>
-    <p id="terminal-note" class="hint" role="status" hidden></p>
-    <ol id="login-steps" aria-label="Login steps" hidden></ol>
-    <section id="waiting" class="waiting" hidden>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Box">
+      <button id="tab-work" role="tab" aria-selected="true" aria-controls="work-panel">Work <span id="tab-work-badge" class="badge" hidden></span></button>
+      <button id="tab-box-settings" role="tab" aria-selected="false" aria-controls="box-settings-panel">Settings <span id="tab-settings-mark" class="dot-mark" hidden aria-label="restart needed"></span></button>
+    </div>
+  </header>
+  <header id="settings-head" hidden>
+    <div class="top">
       <div>
-        <h2>Waiting for you</h2>
-        <p>The agent asks to publish these branches. Nothing leaves this Mac until you publish.</p>
+        <h1>Settings</h1>
+        <p class="hint">For every box. Saved to ~/.config/sandcastle/config.toml; other lines in that file stay as they are.</p>
       </div>
-      <ul id="requests"></ul>
+      <button id="settings-close" type="button">Close</button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Settings">
+      <button role="tab" data-settings-tab="vendors" aria-selected="true">Vendors</button>
+      <button role="tab" data-settings-tab="network" aria-selected="false">Network</button>
+      <button role="tab" data-settings-tab="limits" aria-selected="false">Limits</button>
+      <button role="tab" data-settings-tab="unlocking" aria-selected="false">Unlocking</button>
+    </div>
+  </header>
+
+  <!-- Fixed: what went wrong and what happened by itself, always in view. -->
+  <div id="pinned">
+    <div id="error" role="alert" hidden>
+      <div>
+        <p id="error-title"></p>
+        <p id="error-detail"></p>
+      </div>
+      <button id="error-close">Dismiss</button>
+    </div>
+    <ul id="notices" role="status"></ul>
+    <p id="busy" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
+  </div>
+
+  <!-- The only part that scrolls. -->
+  <div id="scroll" hidden>
+    <section id="vendor-failures" class="waiting" hidden>
+      <div>
+        <h2>Some vendors could not be read</h2>
+        <p>Boxes that use them cannot start; the others work as usual. If a reference is wrong, fix it in Settings first. Retry reads the vendors from Settings and every key again.</p>
+      </div>
+      <ul id="vendor-failure-list"></ul>
+      <div id="retry-password-row">
+        <label for="retry-password">Bitwarden master password</label>
+        <input id="retry-password" type="password" autocomplete="off">
+      </div>
+      <div class="actions">
+        <button id="vendor-retry" class="primary">Retry</button>
+        <button id="vendor-continue">Continue without them</button>
+      </div>
     </section>
 
-    <section>
+    <form id="new-box" hidden novalidate>
+      <h1>New box</h1>
+      <p id="new-box-folder" class="mono"></p>
+      <h2 id="new-box-vendor-title">Runs with</h2>
+      <div id="new-box-vendors" class="segments" role="group" aria-labelledby="new-box-vendor-title"></div>
+      <p id="new-box-hint" class="hint">A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.</p>
+      <div class="actions">
+        <button class="primary" type="submit">Start box</button>
+        <button id="new-box-cancel" type="button">Cancel</button>
+      </div>
+    </form>
+
+    <section id="setup" hidden>
       <div class="row">
         <div>
-          <h2>Agent's work</h2>
-          <p class="hint">Fetching never checks out or merges. Review like a pull request from a stranger: <span class="mono">git log -p HEAD..sandcastle/&lt;branch&gt;</span></p>
+          <h1>Set up sandcastle</h1>
+          <p>These must be in place before sandcastle can unlock. Apple container installs with one button; other tools in Terminal: Copy and open Terminal, then paste. This list checks again every few seconds.</p>
         </div>
-        <button id="fetch">Fetch commits</button>
+        <button id="check-again">Check again</button>
       </div>
-      <ul id="branches"></ul>
+      <ol id="requirements"></ol>
     </section>
 
-    <section class="settings">
-      <p class="label">Settings</p>
-      <h2 id="push-mode-title">When the agent pushes</h2>
-      <div id="push-mode" class="segments" role="group" aria-labelledby="push-mode-title">
-        <button data-mode="ask" aria-pressed="false">Ask me</button>
-        <button data-mode="always" aria-pressed="false">Publish at once</button>
-        <button data-mode="off" aria-pressed="false">Never</button>
-      </div>
-      <p id="push-mode-text" class="hint"></p>
-      <p id="push-warning" class="problem" hidden>Without review, CI that runs on pushes runs the agent's code with the secrets its workflows have.</p>
+    <form id="settings" hidden novalidate>
+      <fieldset data-settings-tab="vendors">
+        <legend>Vendors</legend>
+        <p class="hint">The LLM gateways the agent's model requests go to; each box uses one. The key reference says where the key is in your vault, never the key itself. Keys are read when you unlock.</p>
+        <div id="vendors"></div>
+        <button id="add-vendor" type="button">Add vendor</button>
+        <p class="hint">A new or changed vendor takes effect at the next unlock, or after Retry.</p>
+      </fieldset>
+      <fieldset data-settings-tab="network">
+        <legend>Hosts boxes may reach</legend>
+        <div>
+          <label for="egress">One host per line, exact names. Add <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
+          <textarea id="egress" rows="5" spellcheck="false" aria-describedby="egress-hint egress-warning"></textarea>
+          <p id="egress-hint" class="hint">Every box may open HTTPS connections to these hosts through the relay. The LLM gateway is reached separately and needs no line.</p>
+          <p id="egress-warning" class="warning" hidden></p>
+        </div>
+        <div>
+          <label for="egress-private">Hosts on your own network (LAN, Tailscale), same form</label>
+          <textarea id="egress-private" rows="2" spellcheck="false" aria-describedby="egress-private-hint egress-private-warning"></textarea>
+          <p id="egress-private-hint" class="hint">Hosts above must have a public address, so a box cannot reach your network through them. Only hosts here may resolve to private or Tailscale addresses. The Mac itself stays out of reach.</p>
+          <p id="egress-private-warning" class="warning" hidden></p>
+        </div>
+        <p class="hint">Running boxes keep their hosts until they restart; their Settings tab offers the restart.</p>
+      </fieldset>
+      <fieldset data-settings-tab="limits">
+        <legend>Limits for each box</legend>
+        <div class="pair">
+          <div>
+            <label for="cpus">CPUs</label>
+            <input id="cpus" type="number" min="1" step="1">
+          </div>
+          <div>
+            <label for="memory">Memory</label>
+            <input id="memory" spellcheck="false" placeholder="4G">
+          </div>
+        </div>
+        <p class="hint">Used by boxes started after saving.</p>
+      </fieldset>
+      <fieldset data-settings-tab="unlocking">
+        <legend>Unlocking</legend>
+        <p class="hint">These act at once; they are not part of Save.</p>
+        <div>
+          <p id="service-state"></p>
+          <p class="hint">With the firewall service on, unlocking needs no Touch ID or macOS password. macOS runs sandcastle's firewall part as root. It takes requests only from admin users of this Mac, and only a box's addresses: it writes the firewall rules itself, so it can confine a box and nothing else.</p>
+          <div class="actions">
+            <button id="service-on" type="button">Turn on</button>
+            <button id="service-settings" type="button">Open System Settings</button>
+            <button id="service-off" type="button">Turn off</button>
+          </div>
+        </div>
+        <div>
+          <p id="saved-keys"></p>
+          <p class="hint">So that unlocking does not ask for your Bitwarden master password, sandcastle saves a copy of each LLM key it reads from your vault in the macOS Keychain (shown in Keychain Access as "sandcastle key cache"). A copy the gateway refuses is replaced from the vault. Removing the copies changes nothing in your vault: the next unlock asks for the master password once and saves them again.</p>
+          <div class="actions">
+            <button id="forget-keys" type="button">Remove saved keys</button>
+          </div>
+        </div>
+      </fieldset>
+    </form>
 
-      <div id="box-vendor-part">
+    <form id="unlock" hidden>
+      <h1 id="unlock-title">Unlock sandcastle</h1>
+      <p id="unlock-intro">sandcastle asks once for what it needs. After that, boxes start and stop without prompts until you lock or quit.</p>
+      <ol id="steps" hidden>
+        <li id="step-1"><span class="mark" aria-hidden="true"></span><span>Apple container is running</span></li>
+        <li id="step-2"><span class="mark" aria-hidden="true"></span><span><strong id="step-2-title">Firewall: Touch ID or macOS password</strong><span class="hint">A box may reach only sandcastle's relay on this Mac.</span></span></li>
+        <li id="step-3"><span class="mark" aria-hidden="true"></span><span id="step-3-title">Vault: read the LLM key</span></li>
+      </ol>
+      <div id="password-row">
+        <label for="password">Bitwarden master password</label>
+        <input id="password" type="password" autocomplete="off" aria-describedby="password-problem">
+        <p id="password-problem" class="problem" hidden>Enter the Bitwarden master password.</p>
+        <p class="hint">Needed to read the LLM key. It is handed to the Bitwarden CLI once and not kept.</p>
+      </div>
+      <p id="sudo-hint" class="hint">After you press Unlock, macOS asks for Touch ID (sudo). Without Touch ID for sudo, a dialog asks for your macOS login password instead. It is needed to load firewall rules: a box may reach only sandcastle's relay on this Mac.</p>
+      <p id="service-hint" class="hint" hidden>To unlock without this prompt, turn on the firewall service in Settings (once).</p>
+      <button id="unlock-button" class="primary" type="submit">Unlock</button>
+    </form>
+
+    <section id="work-panel" role="tabpanel" aria-labelledby="tab-work" hidden>
+      <p id="terminal-note" class="hint" role="status" hidden></p>
+      <ol id="login-steps" aria-label="Login steps" hidden></ol>
+      <section id="waiting" class="waiting" hidden>
+        <div>
+          <h2>Waiting for you</h2>
+          <p>The agent asks to publish these branches. Nothing leaves this Mac until you publish.</p>
+        </div>
+        <ul id="requests"></ul>
+      </section>
+      <section>
+        <div class="row">
+          <div>
+            <h2>Agent's work</h2>
+            <p class="hint">Fetching never checks out or merges. Review like a pull request from a stranger: <span class="mono">git log -p HEAD..sandcastle/&lt;branch&gt;</span></p>
+          </div>
+          <button id="fetch">Fetch commits</button>
+        </div>
+        <ul id="branches"></ul>
+      </section>
+      <section>
+        <h2>Refused hosts</h2>
+        <p id="refused-empty" class="hint">None lately. Hosts the box tries to reach and may not appear here.</p>
+        <ul id="refused"></ul>
+        <p id="refused-hint" class="hint" hidden>If the agent needs one, add it under Settings, Hosts for this box. Plain <code>http://</code> is not supported yet.</p>
+      </section>
+    </section>
+
+    <section id="box-settings-panel" role="tabpanel" aria-labelledby="tab-box-settings" hidden>
+      <section>
+        <h2 id="push-title">When the agent pushes</h2>
+        <p class="hint">Takes effect at once, also while the box runs. Top is safest.</p>
+        <div id="push-scale" class="scale" role="radiogroup" aria-labelledby="push-title"></div>
+      </section>
+      <section id="merge-part">
+        <h2 id="merge-title">After publishing</h2>
+        <p class="hint">Needs the GitHub CLI on this Mac, logged in (gh auth login). Top is safest.</p>
+        <div id="merge-scale" class="scale" role="radiogroup" aria-labelledby="merge-title"></div>
+        <ul id="merge-note" class="note" hidden></ul>
+      </section>
+      <section id="box-vendor-part">
         <h2 id="box-vendor-title">Vendor</h2>
         <div id="box-vendor" class="segments" role="group" aria-labelledby="box-vendor-title"></div>
         <p id="box-vendor-text" class="hint"></p>
-      </div>
-
-      <h2>Extra hosts for this box</h2>
-      <label for="box-hosts">On top of the hosts in Settings. One per line, exact names, <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
-      <textarea id="box-hosts" rows="3" spellcheck="false" aria-describedby="box-hosts-warning"></textarea>
-      <p id="box-hosts-warning" class="warning" hidden></p>
-      <label for="box-private">Hosts on your own network (LAN, Tailscale) for this box. Only these may resolve to private or Tailscale addresses.</label>
-      <textarea id="box-private" rows="2" spellcheck="false" aria-describedby="box-private-warning"></textarea>
-      <p id="box-private-warning" class="warning" hidden></p>
-      <div class="row">
-        <p class="hint">Applies when the box starts next.</p>
-        <button id="box-hosts-save">Save hosts</button>
-      </div>
+      </section>
+      <section>
+        <h2>Hosts for this box</h2>
+        <label for="box-hosts">On top of the hosts in Settings. One per line, exact names, <code>:port</code> for a port other than 443. Plain <code>http://</code> is not supported yet.</label>
+        <textarea id="box-hosts" rows="3" spellcheck="false" aria-describedby="box-hosts-warning"></textarea>
+        <p id="box-hosts-warning" class="warning" hidden></p>
+        <label for="box-private">Hosts on your own network (LAN, Tailscale) for this box. Only these may resolve to private or Tailscale addresses.</label>
+        <textarea id="box-private" rows="2" spellcheck="false" aria-describedby="box-private-warning"></textarea>
+        <p id="box-private-warning" class="warning" hidden></p>
+        <p id="box-hosts-note" class="hint">Applies when the box starts next.</p>
+      </section>
+      <section id="danger" class="danger">
+        <div id="delete-rest" class="row">
+          <div>
+            <h2>Delete this box</h2>
+            <p class="hint">Deletes the agent's clone, chat sessions and caches. Your folder on this Mac is not touched.</p>
+          </div>
+          <button id="delete">Delete box…</button>
+        </div>
+        <div id="confirm-delete" role="group" aria-labelledby="confirm-title" hidden>
+          <h2 id="confirm-title"></h2>
+          <p>The agent's clone, chat sessions and caches are deleted. Commits you have not fetched are lost. This cannot be undone. Your folder on this Mac is not touched.</p>
+          <div class="actions">
+            <button id="delete-yes">Delete box</button>
+            <button id="delete-no">Cancel</button>
+          </div>
+        </div>
+      </section>
     </section>
 
-    <section id="danger" class="danger">
-      <div id="delete-rest" class="row">
-        <div>
-          <h2>Delete this box</h2>
-          <p class="hint">Deletes the agent's clone, chat sessions and caches. Your folder on this Mac is not touched.</p>
-        </div>
-        <button id="delete">Delete box…</button>
-      </div>
-      <div id="confirm-delete" role="group" aria-labelledby="confirm-title" hidden>
-        <h2 id="confirm-title"></h2>
-        <p>The agent's clone, chat sessions and caches are deleted. Commits you have not fetched are lost. This cannot be undone. Your folder on this Mac is not touched.</p>
-        <div class="actions">
-          <button id="delete-yes">Delete box</button>
-          <button id="delete-no">Cancel</button>
-        </div>
-      </div>
-    </section>
-  </section>
+    <p id="empty" hidden>No boxes yet. Add a folder with the + button. A Git repository is cloned into its box; any other folder gets an empty box.</p>
+  </div>
 
-  <p id="empty" hidden>No boxes yet. Add a folder with the + button. A Git repository is cloned into its box; any other folder gets an empty box.</p>
+  <!-- Fixed: unsaved text fields, or a restart that would apply them. -->
+  <div id="savebar" hidden>
+    <p id="savebar-text"></p>
+    <button id="savebar-discard" type="button">Discard</button>
+    <button id="savebar-save" type="button">Save</button>
+    <button id="savebar-restart" class="decide" type="button" hidden>Save and restart</button>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
 </main>
 <script src="app.js"></script>
 </body>

@@ -245,14 +245,15 @@ For every box, add them in Settings under "Hosts on your own network", or as `pr
 
 ### Letting the agent push
 
-The agent can also run `git push origin <branch>` in the box. The box has no credentials and pushes nothing itself: the request goes to your Mac, which fetches the branch and pushes it with your own Git setup, always as `sandcastle/<branch>` on your remote. The agent cannot touch `main` or any other branch, cannot force and cannot delete.
+The agent can also run `git push origin <branch>` in the box. The box has no credentials and pushes nothing itself: the request goes to your Mac, which fetches the branch and pushes it with your own Git setup, always as `sandcastle/<branch>` on your remote. The agent cannot touch `main` or any other branch, and cannot delete.
 
 What a push leads to is set per box, on your Mac:
 
 ```
 sandcastle push-mode            # show it
 sandcastle push-mode ask        # default: every push waits for you
-sandcastle push-mode always     # published at once, without review
+sandcastle push-mode always     # published at once; CI changes and rewrites still wait for you
+sandcastle push-mode all        # everything published at once, nothing held back
 sandcastle push-mode off        # refused; you use `sandcastle fetch`
 ```
 
@@ -267,7 +268,21 @@ sandcastle push <branch> --deny       # drop the request
 
 The app has the same in a box's detail pane. `sandcastle push <branch>` also works without a request from the agent.
 
-Be careful with `always`: once a branch is on your remote, CI that runs on pushes runs the agent's code with the secrets its workflows have. Pushes that change CI configuration (`.github`, `.gitlab-ci.yml` and similar) still wait for you, but sandcastle cannot tell what your existing workflows execute. No pull request is opened for you; the output of a push usually has the link.
+Be careful with `always`: once a branch is on your remote, CI that runs on pushes runs the agent's code with the secrets its workflows have. Pushes that change CI configuration (`.github`, `.gitlab-ci.yml` and similar) still wait for you, but sandcastle cannot tell what your existing workflows execute. Without merging (below), no pull request is opened for you; the output of a push usually has the link.
+
+`sandcastle/<branch>` belongs to the box: when the agent rebases, the next push replaces it, but only if nobody else pushed to it since (`--force-with-lease`). The review says how many published commits a rewrite drops, and `always` waits for you on every rewrite. In the box, `sandcastle-fetch` makes your Mac fetch your remote (read-only, at most every 30 seconds); the agent sees it as `upstream/<branch>`. A failed push tells the agent Git's error, without credentials.
+
+### Merging the agent's work
+
+With `always`, the least manual way is to let GitHub merge:
+
+```
+sandcastle merge checks   # pull request, merged by GitHub once the required checks pass
+sandcastle merge always   # pull request, merged at once
+sandcastle merge off      # default: the branch stays as sandcastle/<branch>
+```
+
+After each publish your Mac opens a pull request from `sandcastle/<branch>` to the default branch (or reuses the open one). It needs the GitHub CLI logged in on your Mac (`brew install gh`, `gh auth login`). With `checks` it turns on GitHub's auto-merge; that needs "Allow auto-merge" in the repository's settings and required status checks on the default branch, which private repositories on GitHub Free cannot have. Without them the pull request waits for you. With `always` it merges at once, checks or not, also on GitHub Free. Setting a mode tells you whether it can work for each repository. Either way the agent's code reaches your default branch without your review. The app has these under "After publishing", listed from safest to least safe.
 
 A box does not need a Git repository. In a folder that is not inside one, `up` starts a box with an empty workspace; nothing from the folder is in it. The agent can create a repository there or clone a public one. To get its commits out, run `git init` in the folder on your Mac, then `sandcastle fetch`.
 

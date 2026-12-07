@@ -49,6 +49,35 @@ impl Log {
     }
 }
 
+/// Hosts the box was refused or could not reach lately, newest first and
+/// each once: `(host:port, why)`. Read from the end of the log at `path`.
+pub fn recent_refusals(path: &Path, limit: usize) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read(path) else { return Vec::new() };
+    // The tail is enough, and a long-running box has a long log.
+    let text = String::from_utf8_lossy(&text[text.len().saturating_sub(64 * 1024)..]).into_owned();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in text.lines().rev() {
+        let Some((_, message)) = line.split_once(" egress: ") else { continue };
+        let entry = if let Some(rest) = message.strip_prefix("refused ") {
+            match rest.split_once(": ") {
+                Some((target, why)) if !target.contains(' ') => (target.to_string(), why.to_string()),
+                _ => continue,
+            }
+        } else if let Some((target, why)) = message.split_once(" failed: ") {
+            (target.to_string(), why.to_string())
+        } else {
+            continue;
+        };
+        if !found.iter().any(|(target, _)| *target == entry.0) {
+            found.push(entry);
+            if found.len() == limit {
+                break;
+            }
+        }
+    }
+    found
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -78,6 +107,26 @@ fn timestamp(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_refusals_are_newest_first_and_once_each() {
+        let path = std::env::temp_dir().join(format!("sandcastle-refusals-{}.log", std::process::id()));
+        std::fs::write(
+            &path,
+            "2026-12-07T10:00:00Z egress: refused sentry.io:443: not on the allowlist\n\
+             2026-12-07T10:00:01Z egress: allowed github.com:443\n\
+             2026-12-07T10:00:02Z egress: pi.lan:8443 failed: resolves to a private address; put it on the private network list\n\
+             2026-12-07T10:00:03Z egress: refused sentry.io:443: not on the allowlist\n\
+             2026-12-07T10:00:04Z egress: refused GET http://x/: only CONNECT is supported\n",
+        )
+        .unwrap();
+        let found = recent_refusals(&path, 5);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0], ("sentry.io:443".to_string(), "not on the allowlist".to_string()));
+        assert!(found[1].1.contains("private network list"));
+        assert_eq!(recent_refusals(&path, 1).len(), 1);
+        assert!(recent_refusals(Path::new("/nonexistent"), 5).is_empty());
+    }
 
     #[test]
     fn timestamps_are_utc_dates() {

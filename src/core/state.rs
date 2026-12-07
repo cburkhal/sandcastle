@@ -25,6 +25,10 @@ pub struct BoxRecord {
     /// Lives here, on the host: a repo must not widen its own access.
     #[serde(default)]
     pub push: PushMode,
+    /// After publishing, open a pull request to the default branch and let
+    /// GitHub merge it once its required checks pass (`crate::forge`).
+    #[serde(default)]
+    pub merge: MergeMode,
     /// The config's vendor the box's model requests go to. `None` for boxes
     /// from before vendors: they use the only vendor there is.
     #[serde(default)]
@@ -53,8 +57,12 @@ pub enum PushMode {
     /// Queued until the owner approves or denies it.
     #[default]
     Ask,
-    /// Published at once, except changes to CI configuration, which are queued.
+    /// Published at once, except changes to CI configuration and rewrites of
+    /// a published branch, which are queued.
     Always,
+    /// Everything published at once, CI changes and rewrites included. For
+    /// repositories where nothing the agent does matters (owner answer 61).
+    All,
 }
 
 impl PushMode {
@@ -63,6 +71,7 @@ impl PushMode {
             "off" => Some(PushMode::Off),
             "ask" => Some(PushMode::Ask),
             "always" => Some(PushMode::Always),
+            "all" => Some(PushMode::All),
             _ => None,
         }
     }
@@ -72,7 +81,58 @@ impl PushMode {
             PushMode::Off => "off",
             PushMode::Ask => "ask",
             PushMode::Always => "always",
+            PushMode::All => "all",
         }
+    }
+}
+
+/// What happens after a branch was published (`crate::forge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMode {
+    /// The branch stays as `sandcastle/<branch>`.
+    #[default]
+    Off,
+    /// A pull request that GitHub merges once its required checks pass.
+    Checks,
+    /// A pull request merged at once, checks or not (owner answer 61).
+    Always,
+}
+
+impl MergeMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(MergeMode::Off),
+            "checks" => Some(MergeMode::Checks),
+            "always" => Some(MergeMode::Always),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MergeMode::Off => "off",
+            MergeMode::Checks => "checks",
+            MergeMode::Always => "always",
+        }
+    }
+}
+
+// Test builds of 0.4.4 stored `merge` as true or false.
+impl<'de> Deserialize<'de> for MergeMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Flag(bool),
+            Name(String),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Flag(true) => MergeMode::Checks,
+            Stored::Flag(false) => MergeMode::Off,
+            Stored::Name(name) => MergeMode::parse(&name)
+                .ok_or_else(|| serde::de::Error::custom(format!("unknown merge mode {name}")))?,
+        })
     }
 }
 
@@ -232,6 +292,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn merge_modes_read_old_flags_and_names() {
+        #[derive(Deserialize)]
+        struct Holder {
+            merge: MergeMode,
+        }
+        let read = |text: &str| serde_json::from_str::<Holder>(text).map(|h| h.merge).ok();
+        assert_eq!(read(r#"{"merge": true}"#), Some(MergeMode::Checks));
+        assert_eq!(read(r#"{"merge": false}"#), Some(MergeMode::Off));
+        assert_eq!(read(r#"{"merge": "always"}"#), Some(MergeMode::Always));
+        assert_eq!(read(r#"{"merge": "sometimes"}"#), None);
+        assert_eq!(PushMode::parse("all"), Some(PushMode::All));
+        assert_eq!(PushMode::All.name(), "all");
+    }
+
+    #[test]
     fn box_names_are_stable_readable_and_distinct() {
         let a = box_name(Path::new("/Users/me/projects/My Repo_2"));
         assert_eq!(a, box_name(Path::new("/Users/me/projects/My Repo_2")));
@@ -264,6 +339,7 @@ mod tests {
             image_digest: String::new(),
             ui_port: None,
             push: PushMode::Ask,
+            merge: MergeMode::Off,
             vendor: None,
             extra_hosts: Vec::new(),
             private_hosts: Vec::new(),
@@ -284,6 +360,7 @@ mod tests {
             image_digest: "sha256:x".into(),
             ui_port: None,
             push: PushMode::Ask,
+            merge: MergeMode::Off,
             vendor: Some("work".into()),
             extra_hosts: vec!["pypi.org".into()],
             private_hosts: vec!["pi.example.ts.net:8443".into()],

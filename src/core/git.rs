@@ -212,6 +212,16 @@ pub fn seed(cx: &App, box_name: &str, sources: &[Source]) -> Result<()> {
                 continue;
             }
         }
+        // The owner's remote as the Mac last fetched it, as `upstream/*`
+        // (`sandcastle-fetch` makes the Mac fetch it). Read from the same
+        // read-only source; refreshed each start.
+        run(&["git", "-C", &dir, "config", "--unset-all", "remote.origin.fetch", "^\\+refs/remotes/"])?;
+        if let Ok(remote) = super::push::remote(source.host_repo()) {
+            let refspec = format!("+refs/remotes/{remote}/*:refs/remotes/upstream/*");
+            if run(&["git", "-C", &dir, "config", "--add", "remote.origin.fetch", &refspec])? {
+                run(&["git", "-C", &dir, "fetch", "--quiet", "origin"])?;
+            }
+        }
         // `git push origin <branch>` goes to sandcastle's helper, which asks the
         // owner's Mac to publish the branch (see `core::push`). Convenience, not
         // a control: the agent can change its own Git config, and gains nothing.

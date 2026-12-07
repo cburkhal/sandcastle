@@ -17,8 +17,21 @@ let selected = null;
 // service is on (or the app runs with --no-firewall) and every key is in the
 // Keychain. "pending" until the first status says whether it can.
 let autoUnlock = "pending";
-// The command that runs: { kind, box } or null. The window is inert meanwhile.
+// The window-wide command that runs: { kind } or null. The window is inert
+// meanwhile. Commands for one box do not set it: see `boxBusy`.
 let busy = null;
+// Commands that run for one box, by box name: { kind, text }. Other boxes
+// and views stay usable meanwhile.
+const boxBusy = {};
+// Folders of new boxes whose first start runs; they have no record yet.
+const newStarts = new Set();
+// The box tab shown ("work" or "settings") and the settings tab.
+let boxTab = "work";
+let settingsTab = "vendors";
+// The settings form has edits that are not saved.
+let settingsDirty = false;
+// What GitHub said when merging was set, by box: lines to show.
+const mergeNotes = {};
 // The box whose deletion waits for a confirmation, or null.
 let confirming = null;
 // What the last review of a push request showed: { box, branch, text } or null.
@@ -27,6 +40,8 @@ let reviewed = null;
 let unlockStep = 0;
 // The last error of a background refresh, so it is not shown again and again.
 let refreshError = null;
+// Set once the first state arrived; until then the start screen shows.
+let loaded = false;
 
 const folderName = (path) => path.split("/").filter(Boolean).pop() || path;
 
@@ -35,6 +50,16 @@ function showError(title, error) {
   $("error-title").textContent = title;
   $("error-detail").textContent = error instanceof Error ? error.message : String(error);
   $("error").hidden = false;
+}
+
+// A short confirmation near the bottom of the window that fades by itself.
+// Errors never go here: they stay pinned until dismissed.
+function toast(text) {
+  const item = document.createElement("div");
+  item.className = "toast";
+  item.textContent = text;
+  $("toasts").append(item);
+  setTimeout(() => item.remove(), 5000);
 }
 
 function addNotices(notices) {
@@ -51,10 +76,13 @@ function addNotices(notices) {
 }
 
 // Run one command. `what` says what is shown while it runs and if it fails:
-// { busy, failed, kind, box }. Returns whether it succeeded.
+// { busy, failed, kind, box }. With `box`, only that box waits: its row and
+// header show `busy`, everything else stays usable. Returns whether it
+// succeeded.
 async function run(what, action) {
+  if (what.box) return runForBox(what, action);
   if (busy) return false;
-  busy = { kind: what.kind, box: what.box || null };
+  busy = { kind: what.kind, box: null };
   $("error").hidden = true;
   $("busy-text").textContent = what.busy;
   $("busy").hidden = false;
@@ -84,6 +112,30 @@ async function run(what, action) {
   $("busy").hidden = true;
   await refresh();
   return ok;
+}
+
+async function runForBox(what, action) {
+  if (busy || boxBusy[what.box]) return false;
+  boxBusy[what.box] = { kind: what.kind, text: what.busy };
+  render();
+  let ok = true;
+  try {
+    await action();
+  } catch (error) {
+    ok = false;
+    showError(what.failed, error);
+  }
+  delete boxBusy[what.box];
+  await refresh();
+  return ok;
+}
+
+// What a box is doing, for its row and header: a start's stage from the app,
+// or the command this window runs for it.
+function boxActivity(box) {
+  const stage = current.starting && current.starting[box.name];
+  if (stage) return `Starting: ${stage.charAt(0).toLowerCase()}${stage.slice(1)}`;
+  return boxBusy[box.name] ? boxBusy[box.name].text : null;
 }
 
 // The agent's login steps while it runs in Terminal: done ones ticked, the
@@ -122,10 +174,12 @@ async function refresh() {
   if (busy) return;
   try {
     current = await invoke("status");
+    loaded = true;
     refreshError = null;
     addNotices(current.notices);
   } catch (error) {
     const message = String(error);
+    loaded = true;
     if (message !== refreshError) showError("Could not read sandcastle's state", error);
     refreshError = message;
   }
@@ -134,8 +188,9 @@ async function refresh() {
 
 function boxRow(box) {
   const row = document.createElement("div");
-  row.className = "box" + (box.running ? " running" : "");
-  row.setAttribute("aria-current", String(box.name === selected));
+  const activity = boxActivity(box);
+  row.className = "box" + (box.running ? " running" : "") + (activity ? " busy" : "");
+  row.setAttribute("aria-current", String(box.name === selected && view === null));
 
   const select = document.createElement("button");
   select.className = "select";
@@ -148,71 +203,101 @@ function boxRow(box) {
   name.textContent = folderName(box.repo);
   const state = document.createElement("span");
   state.className = "state";
-  const mine = busy && busy.box === box.name;
-  state.textContent = mine && busy.kind === "start" ? "Starting…"
-    : mine && busy.kind === "stop" ? "Stopping…"
-    : box.running ? "Running" : "Stopped";
-  if (box.agent !== "opencode") state.textContent += ` · ${box.agent_title}`;
-  if (box.needs_login) {
+  state.textContent = activity ? `${activity}…` : box.running ? "Running" : "Stopped";
+  if (!activity && box.agent !== "opencode") state.textContent += ` · ${box.agent_title}`;
+  if (box.needs_login && !activity) {
     state.textContent += " · log in";
-    state.classList.add("attention");
-  }
-  if (box.requests.length > 0) {
-    state.textContent += ` · ${box.requests.length} waiting`;
     state.classList.add("attention");
   }
   label.append(name, state);
   select.append(dot, label);
+  if (box.requests.length > 0) {
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = String(box.requests.length);
+    badge.title = `${box.requests.length} waiting for you`;
+    select.append(badge);
+  }
   select.addEventListener("click", () => {
+    if (selected !== box.name) { confirming = null; $("branches").replaceChildren(); }
     selected = box.name;
-    confirming = null;
-    $("branches").replaceChildren();
+    view = null;
     render();
   });
+  row.append(select);
 
+  if (box.placeholder) return row;
   const toggle = document.createElement("button");
   toggle.className = "toggle";
   toggle.textContent = box.running ? "Stop" : "Start";
   toggle.setAttribute("aria-label", `${box.running ? "Stop" : "Start"} the box for ${folderName(box.repo)}`);
-  toggle.disabled = Boolean(busy) || !current.unlocked;
+  toggle.disabled = Boolean(busy) || Boolean(activity) || !current.unlocked;
   if (!current.unlocked) toggle.title = "Unlock sandcastle first";
   toggle.addEventListener("click", () => {
-    selected = box.name;
-    if (box.running) {
-      run({ busy: "Stopping the box.", failed: `Could not stop the box for ${folderName(box.repo)}`, kind: "stop", box: box.name },
-        () => invoke("stop_box", { name: box.name }));
-    } else {
-      startBox(box.repo, box.name);
-    }
+    if (box.running) stopBox(box);
+    else startBox(box.repo, box.name);
   });
-
-  row.append(select, toggle);
+  row.append(toggle);
   return row;
 }
 
+function stopBox(box) {
+  return run({ busy: "Stopping", failed: `Could not stop the box for ${folderName(box.repo)}`, kind: "stop", box: box.name },
+    async () => {
+      await invoke("stop_box", { name: box.name });
+      toast(`${folderName(box.repo)} stopped.`);
+    });
+}
+
+// Boxes as listed: the app's, plus new ones whose first start runs.
+function listedBoxes() {
+  const known = new Set(current.boxes.map((box) => box.repo));
+  const pending = [...newStarts].filter((path) => !known.has(path)).map((path) => ({
+    name: `new:${path}`, repo: path, running: false, placeholder: true, requests: [], agent: "opencode", agent_title: "",
+  }));
+  return [...current.boxes, ...pending];
+}
+
+// The window opens hidden and is shown once the first state is drawn.
+let shown = false;
+function showWindow() {
+  if (shown) return;
+  shown = true;
+  try { window.__TAURI__.window.getCurrentWindow().show(); } catch (_) { /* the app shows it after a moment */ }
+}
+
 function render() {
+  const boxes = listedBoxes();
   const box = current.boxes.find((b) => b.name === selected) || current.boxes[0] || null;
-  selected = box ? box.name : null;
+  if (!boxes.some((b) => b.name === selected)) selected = box ? box.name : null;
   const working = Boolean(busy);
   const unlocking = working && busy.kind === "unlock";
 
-  $("boxes").replaceChildren(...current.boxes.map(boxRow));
+  $("boot").hidden = loaded;
+  $("scroll").hidden = !loaded;
+  $("boxes").replaceChildren(...boxes.map(boxRow));
 
   $("version").textContent = current.version || "";
-  $("session-state").textContent = current.unlocked ? "Secrets in memory, vault locked" : "Locked";
-  $("firewall-state").textContent = current.firewall
-    ? (current.unlocked ? (current.service === "on" ? "Firewall service active" : "Firewall helper active") : "")
-    : "WARNING: started with --no-firewall. Boxes can reach other services on this Mac.";
+  $("session-state").textContent = current.unlocked ? "Unlocked" : "Locked";
+  $("firewall-state").textContent = !current.firewall
+    ? "WARNING: started with --no-firewall. Boxes can reach other services on this Mac."
+    : current.unlocked
+      ? `${current.service === "on" ? "Firewall service" : "Firewall helper"}${current.needs_password ? "" : ", keys from Keychain"}`
+      : "";
+  $("firewall-state").className = current.firewall ? "hint" : "problem";
   const settingsOpen = view === "settings";
   // Settings or the new-box form take the place of the rest.
   const elsewhere = view !== null;
   $("new-box").hidden = view !== "new-box";
   renderVendorFailures(working);
   $("settings").hidden = !settingsOpen;
+  $("settings-head").hidden = !settingsOpen;
+  for (const part of document.querySelectorAll("[data-settings-tab]")) {
+    if (part.tagName === "FIELDSET") part.hidden = part.dataset.settingsTab !== settingsTab;
+    else part.setAttribute("aria-selected", String(part.dataset.settingsTab === settingsTab));
+  }
   $("open-settings").setAttribute("aria-pressed", String(settingsOpen));
   $("open-settings").disabled = working;
-  $("settings-note").hidden = !current.unlocked;
-  $("settings-save").disabled = working;
   $("lock").hidden = !current.unlocked;
   $("lock").disabled = working;
   $("add").disabled = working || !current.unlocked;
@@ -220,13 +305,13 @@ function render() {
   // Locked: either what must be set up first, or the unlock form. The form
   // stays visible while unlocking, so it is clear that something happens.
   const blocked = !current.unlocked && current.requirements.some((r) => !r.met);
-  $("setup").hidden = !blocked || elsewhere;
+  $("setup").hidden = !loaded || !blocked || elsewhere;
   const requirements = JSON.stringify(current.requirements);
   if (requirements !== drawnRequirements) {
     $("requirements").replaceChildren(...current.requirements.map(requirementItem));
     drawnRequirements = requirements;
   }
-  $("unlock").hidden = current.unlocked || blocked || elsewhere;
+  $("unlock").hidden = !loaded || current.unlocked || blocked || elsewhere;
   // Starting by itself: no form, only what happens.
   const starting = autoUnlock !== "done";
   $("unlock-title").textContent = starting ? "Starting sandcastle" : "Unlock sandcastle";
@@ -249,41 +334,90 @@ function render() {
     $(`step-${number}`).className = number < unlockStep ? "done" : number === unlockStep ? "current" : "";
   }
 
-  const showDetail = current.unlocked && box !== null && !elsewhere;
-  $("detail").hidden = !showDetail;
-  $("empty").hidden = !(current.unlocked && box === null) || working || elsewhere;
-  if (showDetail) {
-    $("box-name").textContent = folderName(box.repo);
-    $("box-repo").textContent = box.repo;
-    const mine = working && busy.box === box.name;
-    $("box-state").textContent = mine && busy.kind === "start" ? "Starting…"
-      : mine && busy.kind === "stop" ? "Stopping…"
-      : box.needs_login ? "Running. Log in to Claude once for this box: the button opens Terminal, and the steps below follow along."
-      : box.running && box.remote_url ? `Running ${box.agent_title}. Talk to it in the Claude app (Remote Control).`
-      : box.running ? "Running" : "Stopped. Start it in the list on the left to chat or fetch.";
-    renderPublishing(box, working);
-    renderBoxSettings(box, working);
-    if (confirming !== box.name) confirming = null;
-    $("delete-rest").hidden = confirming !== null;
-    $("danger").classList.toggle("confirming", confirming !== null);
-    $("delete").disabled = working;
-    $("confirm-delete").hidden = confirming === null;
-    $("confirm-title").textContent = `Delete the box for ${box.repo}?`
-      + (box.running ? " It is running and will be stopped first." : "");
-    $("delete-yes").disabled = working;
-    $("delete-no").disabled = working;
-    $("chat").disabled = working || !box.running || box.needs_login;
-    $("chat").textContent = box.remote_url ? "Open in Claude app" : "Open chat";
-    $("claude-login").hidden = !box.needs_login;
-    $("claude-login").disabled = working;
-    $("claude-terminal").hidden = !box.has_terminal;
-    $("claude-terminal").disabled = working || !box.running || box.needs_login;
-    if (terminalNote.box !== box.name) terminalNote = { box: null, text: "" };
-    $("terminal-note").hidden = terminalNote.text === "";
-    $("terminal-note").textContent = terminalNote.text;
-    renderLoginSteps(box);
-    $("fetch").disabled = working || !box.running;
-  }
+  const placeholder = boxes.find((b) => b.name === selected && b.placeholder);
+  const showDetail = current.unlocked && box !== null && !elsewhere && !placeholder;
+  $("box-head").hidden = !showDetail && !(placeholder && !elsewhere);
+  $("work-panel").hidden = !showDetail || boxTab !== "work";
+  $("box-settings-panel").hidden = !showDetail || boxTab !== "settings";
+  $("empty").hidden = !(current.unlocked && boxes.length === 0) || working || elsewhere;
+  if (placeholder && !elsewhere) renderPlaceholderHead(placeholder);
+  if (showDetail) renderBox(box, working);
+  renderSavebar(showDetail ? box : null, working);
+  if (loaded) showWindow();
+}
+
+function renderPlaceholderHead(box) {
+  $("box-name").textContent = folderName(box.repo);
+  $("box-repo").textContent = box.repo;
+  $("box-state").textContent = `${boxActivity(box) || "Starting"}…`;
+  for (const id of ["chat", "box-start", "claude-login", "claude-terminal"]) $(id).hidden = true;
+  document.querySelector("#box-head .tabs").hidden = true;
+}
+
+function renderBox(box, working) {
+  const activity = boxActivity(box);
+  const mine = Boolean(activity);
+  document.querySelector("#box-head .tabs").hidden = false;
+  $("box-name").textContent = folderName(box.repo);
+  $("box-repo").textContent = box.repo;
+  $("box-state").textContent = activity ? `${activity}…`
+    : box.needs_login ? "Running. Log in to Claude once for this box: the button opens Terminal, and the steps below follow along."
+    : box.running && box.remote_url ? `Running ${box.agent_title}. Talk to it in the Claude app (Remote Control).`
+    : box.running ? `Running ${box.agent_title}` : "Stopped";
+  $("tab-work").setAttribute("aria-selected", String(boxTab === "work"));
+  $("tab-box-settings").setAttribute("aria-selected", String(boxTab === "settings"));
+  $("tab-work-badge").hidden = box.requests.length === 0;
+  $("tab-work-badge").textContent = String(box.requests.length);
+  $("tab-settings-mark").hidden = !(box.running && box.hosts_pending);
+
+  $("box-start").hidden = box.running;
+  $("box-start").disabled = working || mine;
+  $("chat").hidden = !box.running;
+  $("chat").disabled = working || mine || box.needs_login;
+  $("chat").textContent = box.remote_url ? "Open in Claude app" : "Open chat";
+  $("claude-login").hidden = !box.needs_login;
+  $("claude-login").disabled = working;
+  $("claude-terminal").hidden = !box.has_terminal || !box.running;
+  $("claude-terminal").disabled = working || mine || box.needs_login;
+
+  // Work.
+  if (terminalNote.box !== box.name) terminalNote = { box: null, text: "" };
+  $("terminal-note").hidden = terminalNote.text === "";
+  $("terminal-note").textContent = terminalNote.text;
+  renderLoginSteps(box);
+  renderRequests(box, working || mine);
+  $("fetch").disabled = working || mine || !box.running;
+  renderRefused(box);
+
+  // Settings.
+  renderPublishing(box, working);
+  renderBoxSettings(box, working || mine);
+  if (confirming !== box.name) confirming = null;
+  $("delete-rest").hidden = confirming !== null;
+  $("danger").classList.toggle("confirming", confirming !== null);
+  $("delete").disabled = working || mine;
+  $("confirm-delete").hidden = confirming === null;
+  $("confirm-title").textContent = `Delete the box for ${box.repo}?`
+    + (box.running ? " It is running and will be stopped first." : "");
+  $("delete-yes").disabled = working || mine;
+  $("delete-no").disabled = working;
+}
+
+function renderRefused(box) {
+  const refused = box.refused || [];
+  $("refused-empty").hidden = refused.length > 0;
+  $("refused-hint").hidden = refused.length === 0;
+  $("refused").replaceChildren(...refused.map(([host, why]) => {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "mono";
+    name.textContent = host;
+    const reason = document.createElement("span");
+    reason.className = "hint";
+    reason.textContent = why;
+    item.append(name, reason);
+    return item;
+  }));
 }
 
 // One step of the setup list: done or to do, what was found, and for a step
@@ -319,8 +453,7 @@ function plainButton(text, onClick) {
 }
 
 // A spinner line next to a button deep in the setup list, where the busy
-// line at the top is out of view. `during` runs while it shows; on failure
-// the error banner at the top is scrolled into view.
+// line is not next to the button. `during` runs while it shows.
 function inlineStatus() {
   const line = document.createElement("p");
   line.className = "busy-inline";
@@ -344,7 +477,6 @@ function inlineStatus() {
         line.hidden = true;
         for (const control of controls) control.disabled = false;
       }
-      if (!ok) $("error").scrollIntoView({ block: "nearest", behavior: "smooth" });
       return ok;
     },
   };
@@ -520,7 +652,7 @@ function loginForm() {
     }
     password.value = "";
     code.value = "";
-    addNotices(["The Bitwarden CLI is logged in. Your vault stays locked until you unlock sandcastle."]);
+    toast("The Bitwarden CLI is logged in. Your vault stays locked until you unlock sandcastle.");
     await run({ busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" }, () => invoke("check_again"));
   });
   login = { form };
@@ -587,9 +719,9 @@ $("forget-keys").addEventListener("click", () => run(
   { busy: "Removing the saved keys.", failed: "Could not remove the saved keys", kind: "keys" },
   async () => {
     const count = await invoke("forget_keys");
-    addNotices([count === 0
+    toast(count === 0
       ? "No keys were saved in the macOS Keychain."
-      : `Removed ${count} saved key${count === 1 ? "" : "s"} from the macOS Keychain. Your vault is unchanged; the next unlock asks for the master password once.`]);
+      : `Removed ${count} saved key${count === 1 ? "" : "s"} from the macOS Keychain. Your vault is unchanged; the next unlock asks for the master password once.`);
   },
 ));
 
@@ -600,6 +732,13 @@ async function openSettings() {
     showError("Could not read the settings", error);
     return;
   }
+  fillSettings();
+  view = "settings";
+  render();
+}
+
+// The form as saved; drops unsaved edits.
+function fillSettings() {
   $("vendors").replaceChildren(...savedSettings.vendors.map(vendorRow));
   if (savedSettings.vendors.length === 0) $("vendors").append(vendorRow({ name: "", base_url: "", api_key: "" }));
   $("egress").value = savedSettings.egress_allow.join("\n");
@@ -607,9 +746,14 @@ async function openSettings() {
   $("cpus").value = String(savedSettings.cpus);
   $("memory").value = savedSettings.memory;
   showNewHosts();
-  view = "settings";
+  settingsDirty = false;
   render();
-  $("vendors").querySelector("input").focus();
+}
+
+function markSettingsDirty() {
+  if (settingsDirty) return;
+  settingsDirty = true;
+  render();
 }
 
 // One vendor in the settings form: name, gateway URL, key reference.
@@ -645,6 +789,7 @@ function vendorRow(vendor) {
   remove.textContent = "Remove";
   remove.addEventListener("click", () => {
     row.remove();
+    markSettingsDirty();
     $("add-vendor").focus();
   });
   const head = document.createElement("div");
@@ -661,6 +806,7 @@ function vendorRow(vendor) {
 $("add-vendor").addEventListener("click", () => {
   const row = vendorRow({ name: "", base_url: "", api_key: "" });
   $("vendors").append(row);
+  markSettingsDirty();
   row.querySelector("input").focus();
 });
 
@@ -668,8 +814,10 @@ const formVendors = () => [...$("vendors").querySelectorAll(".vendor")]
   .map((row) => Object.fromEntries([...row.querySelectorAll("input")].map((input) => [input.dataset.key, input.value])))
   .filter((vendor) => vendor.name.trim() || vendor.base_url.trim() || vendor.api_key.trim());
 
+// Closing drops unsaved edits; the next open shows the saved settings.
 function closeSettings() {
   view = null;
+  settingsDirty = false;
   render();
   $("open-settings").focus();
 }
@@ -678,8 +826,10 @@ $("open-settings").addEventListener("click", () => (view === "settings" ? closeS
 $("settings-close").addEventListener("click", closeSettings);
 $("egress").addEventListener("input", showNewHosts);
 $("egress-private").addEventListener("input", showNewHosts);
-$("settings").addEventListener("submit", async (event) => {
-  event.preventDefault();
+$("settings").addEventListener("input", markSettingsDirty);
+$("settings").addEventListener("submit", (event) => { event.preventDefault(); saveSettings(); });
+
+async function saveSettings() {
   const settings = {
     vendors: formVendors(),
     egress_allow: hostLines($("egress").value),
@@ -689,31 +839,114 @@ $("settings").addEventListener("submit", async (event) => {
   };
   const ok = await run({ busy: "Saving the settings.", failed: "Could not save the settings", kind: "settings" },
     () => invoke("save_settings", { settings }));
-  if (ok) {
-    savedSettings = null;
-    closeSettings();
+  if (!ok) return;
+  try {
+    savedSettings = await invoke("get_settings");
+    fillSettings();
+  } catch (_) {
+    settingsDirty = false;
   }
-});
+  toast("Saved. Boxes started from now on use it; running boxes offer a restart.");
+  render();
+}
 
 $("check-again").addEventListener("click", () => run(
   { busy: "Checking the setup.", failed: "Could not check the setup", kind: "check" },
   () => invoke("check_again"),
 ));
 
-const PUSH_MODE_TEXT = {
-  ask: "The branch waits in this window until you publish or drop it. This Mac publishes it as sandcastle/<branch>; the box never gets credentials.",
-  always: "This Mac publishes the branch at once as sandcastle/<branch>, without review. Changes to CI configuration still wait for you.",
-  off: "Pushes are refused. You take the agent's commits with Fetch.",
-};
+// Choices from safest (top) to least safe (bottom), each with a level for
+// the bar beside it: 1 lets nothing out, 4 lets everything through.
+const PUSH_LEVELS = [
+  { value: "off", level: 1, title: "Never", tag: "Safest",
+    text: "Pushes are refused. You take the agent's commits with Fetch." },
+  { value: "ask", level: 2, title: "Ask me",
+    text: "Each push waits here until you publish or drop it. This Mac publishes it as sandcastle/<branch>." },
+  { value: "always", level: 3, title: "Publish at once, hold back risky pushes",
+    text: "Published at once as sandcastle/<branch>. Pushes that change CI configuration or rewrite a published branch wait for you.",
+    warn: "Without review, CI that runs on pushes runs the agent's code with the secrets its workflows have." },
+  { value: "all", level: 4, title: "Publish everything at once", tag: "Least safe",
+    text: "Every push is published at once, CI changes and rewrites included. For repositories where nothing the agent does matters.",
+    warn: "The agent can change CI workflows, and CI runs them with their secrets. A rewrite replaces what was published." },
+];
+const MERGE_LEVELS = [
+  { value: "off", level: 1, title: "Leave the branch", tag: "Safest",
+    text: "The branch stays as sandcastle/<branch>; you open a pull request yourself." },
+  { value: "checks", level: 3, title: "Pull request, merge when checks pass",
+    text: "This Mac opens a pull request to the default branch and turns on GitHub's auto-merge. Without required checks it waits for you.",
+    warn: "The agent's code reaches the default branch without your review; the required checks are the only gate." },
+  { value: "always", level: 4, title: "Pull request, merge at once", tag: "Least safe",
+    text: "This Mac opens a pull request and merges it right away, checks or not. Works without GitHub Pro.",
+    warn: "The agent's code reaches the default branch at once, with no review and no checks." },
+];
+
+// One scale: a radio group of buttons. `onPick` runs for a new choice.
+function renderScale(group, levels, chosen, disabled, onPick) {
+  group.replaceChildren(...levels.map((option) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-checked", String(option.value === chosen));
+    button.disabled = disabled;
+    const bar = document.createElement("span");
+    bar.className = `level l${option.level}`;
+    bar.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 4; i++) bar.append(document.createElement("span"));
+    const text = document.createElement("span");
+    text.className = "text";
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = option.title;
+    if (option.tag) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = option.tag;
+      title.append(tag);
+    }
+    const detail = document.createElement("span");
+    detail.className = "hint";
+    detail.textContent = option.text;
+    text.append(title, detail);
+    if (option.warn && option.value === chosen) {
+      const warn = document.createElement("span");
+      warn.className = "warn";
+      warn.textContent = option.warn;
+      text.append(warn);
+    }
+    button.append(bar, text);
+    button.addEventListener("click", () => { if (option.value !== chosen) onPick(option.value); });
+    return button;
+  }));
+}
 
 function renderPublishing(box, working) {
-  for (const button of document.querySelectorAll("#push-mode button")) {
-    button.setAttribute("aria-pressed", String(button.dataset.mode === box.push_mode));
-    button.disabled = working;
-  }
-  $("push-mode-text").textContent = PUSH_MODE_TEXT[box.push_mode] || "";
-  $("push-warning").hidden = box.push_mode !== "always";
+  renderScale($("push-scale"), PUSH_LEVELS, box.push_mode, working, (mode) => run(
+    { busy: "Saving", failed: "Could not change the setting", kind: "mode", box: box.name },
+    async () => {
+      await invoke("set_push_mode", { name: box.name, mode });
+      toast("Saved. It applies to the next push.");
+    },
+  ));
+  $("merge-part").hidden = box.push_mode === "off";
+  renderScale($("merge-scale"), MERGE_LEVELS, box.merge, working, (mode) => run(
+    { busy: "Asking GitHub", failed: "Could not change the setting", kind: "mode", box: box.name },
+    async () => {
+      mergeNotes[box.name] = await invoke("set_box_merge", { name: box.name, mode });
+      toast("Saved.");
+    },
+  ));
+  // What GitHub said when this was set: whether merging can work here.
+  const notes = box.merge === "off" ? [] : mergeNotes[box.name] || [];
+  $("merge-note").hidden = notes.length === 0;
+  $("merge-note").classList.toggle("waits", notes.some((line) => !line.includes("Ready")));
+  $("merge-note").replaceChildren(...notes.map((line) => {
+    const item = document.createElement("li");
+    item.textContent = line;
+    return item;
+  }));
+}
 
+function renderRequests(box, working) {
   $("waiting").hidden = box.requests.length === 0;
   $("requests").replaceChildren(...box.requests.map((request) => {
     const item = document.createElement("li");
@@ -753,6 +986,7 @@ function renderPublishing(box, working) {
           ? [`${summary.commits.length} new commit(s) on ${summary.branch}:`, ...summary.commits.map((c) => `  ${c}`), "", summary.stat]
           : [`Nothing new on ${summary.branch}: every commit is already in your repository or on its remote.`];
         if (summary.touches_ci) lines.push("", "WARNING: these commits change CI configuration. CI may run them with its secrets once published.");
+        if (summary.drops > 0) lines.unshift(`REWRITE: publishing replaces sandcastle/${summary.branch} on your remote and drops ${summary.drops} commit(s) published there before, including any you reviewed.`, "");
         const where = repo ? ` in ${repo}` : "";
         lines.push("", `Read the changes in a terminal${where}: git log -p sandcastle/${summary.branch} --not --branches --remotes`);
         reviewed = { box: box.name, repo, branch: request.branch, text: lines.join("\n") };
@@ -762,16 +996,17 @@ function renderPublishing(box, working) {
     actions.append(
       review,
       button("Publish", "publish", () => run(
-        { busy: `Publishing ${what} from this Mac.`, failed: `Could not publish ${what}`, kind: "publish" },
+        { busy: `Publishing ${what}`, failed: `Could not publish ${what}`, kind: "publish", box: box.name },
         async () => {
-          addNotices([await invoke("approve_push", { name: box.name, repo, branch: request.branch })]);
+          toast(await invoke("approve_push", { name: box.name, repo, branch: request.branch }));
           reviewed = null;
         },
       )),
       button("Drop", "", () => run(
-        { busy: "Dropping the request.", failed: `Could not drop the request for ${what}`, kind: "deny" },
+        { busy: "Dropping the request", failed: `Could not drop the request for ${what}`, kind: "deny", box: box.name },
         async () => {
           await invoke("deny_push", { name: box.name, repo, branch: request.branch });
+          toast(`Dropped ${what}. Nothing was published.`);
           reviewed = null;
         },
       )),
@@ -787,24 +1022,32 @@ function renderPublishing(box, working) {
   }));
 }
 
-for (const button of document.querySelectorAll("#push-mode button")) {
-  button.addEventListener("click", () => {
-    const box = current.boxes.find((b) => b.name === selected);
-    if (!box || button.dataset.mode === box.push_mode) return;
-    run({ busy: "Saving.", failed: "Could not change the setting", kind: "mode" },
-      () => invoke("set_push_mode", { name: box.name, mode: button.dataset.mode }));
-  });
-}
-
-function startBox(path, name, vendor = null, agent = null) {
-  return run({
-    busy: agent === "claude-code"
-      ? "Starting the box. The first Claude Code box builds its image first; this can take a few minutes."
-      : "Starting the box. The first start of a Git repository clones it; this can take a minute.",
-    failed: `Could not start the box for ${folderName(path)}`,
-    kind: "start",
-    box: name,
-  }, () => invoke("start_box", { path, vendor, agent }));
+// Starts run in the app's background: only this box waits, and its row and
+// header show the stage the start is in. `name` is null for a new box.
+async function startBox(path, name, vendor = null, agent = null) {
+  const failed = `Could not start the box for ${folderName(path)}`;
+  if (name) {
+    const ok = await run({ busy: "Starting", failed, kind: "start", box: name }, () => invoke("start_box", { path, vendor, agent }));
+    if (ok) toast(`${folderName(path)} is ready.`);
+    return ok;
+  }
+  newStarts.add(path);
+  selected = `new:${path}`;
+  render();
+  let ok = true;
+  try {
+    await invoke("start_box", { path, vendor, agent });
+  } catch (error) {
+    ok = false;
+    showError(failed, error);
+  }
+  newStarts.delete(path);
+  await refresh();
+  const started = current.boxes.find((box) => box.repo === path);
+  if (started) selected = started.name;
+  render();
+  if (ok) toast(`${folderName(path)} is ready.`);
+  return ok;
 }
 
 // What the Terminal buttons copied, shown under the header of that box.
@@ -903,7 +1146,50 @@ function renderBoxSettings(box, working) {
   }
   $("box-hosts").disabled = working;
   $("box-private").disabled = working;
-  $("box-hosts-save").disabled = working;
+  renderHostsNote(box);
+}
+
+// Hosts apply at the next start. For a running box that means a restart:
+// unsaved edits offer Save and "Save and restart"; saved but not applied
+// ones (here or in Settings) leave only "Restart box", in amber.
+function hostsEdited(box) {
+  const same = (a, b) => a.length === b.length && a.every((host, i) => host === b[i]);
+  return !same(hostLines($("box-hosts").value), box.extra_hosts) || !same(hostLines($("box-private").value), box.private_hosts);
+}
+
+function renderHostsNote(box) {
+  const edited = hostsEdited(box);
+  const pending = box.running && !edited && box.hosts_pending;
+  $("box-hosts-note").className = pending ? "warning" : "hint";
+  $("box-hosts-note").textContent = !box.running ? "Applies when the box starts next."
+    : edited ? "The running box keeps its current hosts until it restarts."
+    : pending ? "Saved, but the running box still uses its old hosts. Restart it to apply them; the chat and the box's files stay."
+    : "Changes apply when the box restarts.";
+}
+
+// The bar at the bottom: unsaved text fields (box hosts, or the settings
+// form), or saved hosts a running box does not use yet.
+let savebarFor = null;
+function renderSavebar(box, working) {
+  let mode = null;
+  if (view === "settings" && settingsDirty) mode = "settings";
+  else if (box && view === null && boxTab === "settings") {
+    if (hostsEdited(box)) mode = "hosts";
+    else if (box.running && box.hosts_pending) mode = "restart";
+  }
+  savebarFor = mode && box ? { mode, box: box.name } : mode ? { mode } : null;
+  $("savebar").hidden = mode === null;
+  if (mode === null) return;
+  const mine = box && Boolean(boxActivity(box));
+  $("savebar-text").textContent = mode === "settings" ? "Unsaved changes"
+    : mode === "hosts" ? "Unsaved changes to this box's hosts"
+    : "Restart the box to use its new hosts";
+  $("savebar-discard").hidden = mode === "restart";
+  $("savebar-save").hidden = mode === "restart";
+  $("savebar-save").className = mode === "settings" ? "primary" : "";
+  $("savebar-restart").hidden = mode === "settings" || !(box && box.running);
+  $("savebar-restart").textContent = mode === "hosts" ? "Save and restart" : "Restart box";
+  for (const id of ["savebar-discard", "savebar-save", "savebar-restart"]) $(id).disabled = working || mine;
 }
 
 function showNewBoxHosts() {
@@ -914,17 +1200,61 @@ function showNewBoxHosts() {
 }
 
 for (const id of ["box-hosts", "box-private"]) {
-  $(id).addEventListener("input", () => { hostsDirty = true; showNewBoxHosts(); });
+  $(id).addEventListener("input", () => {
+    hostsDirty = true;
+    showNewBoxHosts();
+    const box = current.boxes.find((b) => b.name === selected);
+    if (box) { renderHostsNote(box); renderSavebar(box, Boolean(busy)); }
+  });
 }
-$("box-hosts-save").addEventListener("click", async () => {
+
+async function restartBox(box) {
+  const stopped = await run({ busy: "Stopping", failed: `Could not stop the box for ${folderName(box.repo)}`, kind: "stop", box: box.name },
+    () => invoke("stop_box", { name: box.name }));
+  if (stopped) await startBox(box.repo, box.name);
+}
+
+async function saveBoxHosts() {
   const name = selected;
-  const ok = await run({ busy: "Saving the hosts.", failed: "Could not save the hosts", kind: "hosts" },
+  const box = current.boxes.find((b) => b.name === name);
+  const ok = await run({ busy: "Saving the hosts", failed: "Could not save the hosts", kind: "hosts", box: name },
     () => invoke("set_box_hosts", { name, hosts: hostLines($("box-hosts").value), private: hostLines($("box-private").value) }));
   if (ok) {
     hostsDirty = false;
     hostsShown = null;
+    toast(box && box.running ? "Saved. Restart the box to use the new hosts." : "Saved. Used at the next start.");
     render();
   }
+  return ok;
+}
+
+$("savebar-save").addEventListener("click", () => {
+  if (!savebarFor) return;
+  if (savebarFor.mode === "settings") saveSettings();
+  else saveBoxHosts();
+});
+$("savebar-discard").addEventListener("click", () => {
+  if (!savebarFor) return;
+  if (savebarFor.mode === "settings") { fillSettings(); return; }
+  hostsDirty = false;
+  hostsShown = null;
+  render();
+});
+$("savebar-restart").addEventListener("click", async () => {
+  const box = current.boxes.find((b) => b.name === selected);
+  if (!box || !savebarFor) return;
+  if (savebarFor.mode === "hosts" && !(await saveBoxHosts())) return;
+  await restartBox(box);
+});
+
+$("tab-work").addEventListener("click", () => { boxTab = "work"; render(); });
+$("tab-box-settings").addEventListener("click", () => { boxTab = "settings"; render(); });
+for (const tab of document.querySelectorAll("#settings-head [data-settings-tab]")) {
+  tab.addEventListener("click", () => { settingsTab = tab.dataset.settingsTab; render(); });
+}
+$("box-start").addEventListener("click", () => {
+  const box = current.boxes.find((b) => b.name === selected);
+  if (box) startBox(box.repo, box.name);
 });
 
 // Vendors whose key failed at unlock. Continue hides the list until it changes.
@@ -1002,21 +1332,28 @@ $("delete-yes").addEventListener("click", async () => {
   const box = current.boxes.find((b) => b.name === confirming);
   if (!box) return;
   const ok = await run(
-    { busy: "Deleting the box.", failed: `Could not delete the box for ${folderName(box.repo)}`, kind: "delete", box: box.name },
+    { busy: "Deleting", failed: `Could not delete the box for ${folderName(box.repo)}`, kind: "delete", box: box.name },
     () => invoke("delete_box", { name: box.name }),
   );
-  if (ok) { confirming = null; $("branches").replaceChildren(); render(); }
+  if (ok) {
+    confirming = null;
+    boxTab = "work";
+    $("branches").replaceChildren();
+    toast(`Deleted the box for ${folderName(box.repo)}. Your folder is untouched.`);
+    render();
+  }
 });
 
-$("chat").addEventListener("click", () => run(
-  { busy: "Opening it in your browser.", failed: "Could not open the chat", kind: "chat" },
-  () => invoke("open_chat", { name: selected }),
-));
+$("chat").addEventListener("click", () => quick("Could not open the chat", async () => {
+  await invoke("open_chat", { name: selected });
+  toast("Opened in your browser.");
+}));
 
 $("fetch").addEventListener("click", () => run(
-  { busy: "Fetching the agent's commits.", failed: "Could not fetch the agent's commits", kind: "fetch" },
+  { busy: "Fetching the agent's commits", failed: "Could not fetch the agent's commits", kind: "fetch", box: selected },
   async () => {
     const branches = await invoke("fetch", { name: selected });
+    toast(branches.length ? `Fetched ${branches.length} branch${branches.length === 1 ? "" : "es"} into sandcastle/*.` : "The box has no branches yet.");
     const lines = branches.length ? branches : ["The box has no branches yet."];
     $("branches").replaceChildren(...lines.map((line) => {
       const item = document.createElement("li");
@@ -1040,5 +1377,12 @@ async function start() {
   render();
 }
 
-start();
-setInterval(refresh, 5000);
+// Refresh every 5 seconds, every second while a box starts or stops, so its
+// stage shows as it changes.
+async function loop() {
+  await refresh();
+  const active = Object.keys(boxBusy).length > 0 || newStarts.size > 0 || Object.keys(current.starting || {}).length > 0;
+  setTimeout(loop, active ? 1000 : 5000);
+}
+
+start().then(() => setTimeout(loop, 1000));
