@@ -677,6 +677,9 @@ async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>, agen
     .await
     .map_err(|error| error.to_string())?
     .map_err(text)?;
+    for note in plan.notes() {
+        inner.notice(format!("Not in the box: {note}"));
+    }
     let cx = inner.cx();
     let running = up::start(&cx, &session, plan).await.map_err(text)?;
     if let Ok(mut seen) = inner.logged_in.lock() {
@@ -763,19 +766,21 @@ async fn running_repo(inner: &Inner, name: &str) -> Result<PathBuf, String> {
 }
 
 /// Fetch from the box and describe what publishing `branch` would add.
+/// `repo` names the repo in a box whose folder holds several.
 #[tauri::command]
-async fn review_push(inner: Shared<'_>, name: String, branch: String) -> Result<push::Summary, String> {
-    let repo = running_repo(&inner, &name).await?;
-    push::review(&inner.cx(), &repo, &branch).map_err(text)
+async fn review_push(inner: Shared<'_>, name: String, repo: Option<String>, branch: String) -> Result<push::Summary, String> {
+    let folder = running_repo(&inner, &name).await?;
+    push::review(&inner.cx(), &folder, repo.as_deref(), &branch).map_err(text)
 }
 
 /// Publish `branch` from this Mac as sandcastle/<branch>. Returns what the
 /// remote said, which often has a link to open a pull request.
 #[tauri::command]
-async fn approve_push(inner: Shared<'_>, name: String, branch: String) -> Result<String, String> {
-    let repo = running_repo(&inner, &name).await?;
-    let published = push::approve(&inner.cx(), &repo, &branch).map_err(text)?;
-    Ok(format!("Published {branch} as {} on {}.\n{}", published.branch, published.remote, published.output).trim().to_string())
+async fn approve_push(inner: Shared<'_>, name: String, repo: Option<String>, branch: String) -> Result<String, String> {
+    let folder = running_repo(&inner, &name).await?;
+    let published = push::approve(&inner.cx(), &folder, repo.as_deref(), &branch).map_err(text)?;
+    let what = push::label(repo.as_deref(), &branch);
+    Ok(format!("Published {what} as {} on {}.\n{}", published.branch, published.remote, published.output).trim().to_string())
 }
 
 /// Change the vendor of a stopped box; it applies at its next start.
@@ -822,8 +827,8 @@ async fn retry_vendors(inner: Shared<'_>, password: Option<String>) -> Result<()
 
 /// Drop the agent's request without publishing.
 #[tauri::command]
-async fn deny_push(inner: Shared<'_>, name: String, branch: String) -> Result<(), String> {
-    push::dismiss(&inner.home, &name, &branch).map_err(text)
+async fn deny_push(inner: Shared<'_>, name: String, repo: Option<String>, branch: String) -> Result<(), String> {
+    push::dismiss(&inner.home, &name, repo.as_deref(), &branch).map_err(text)
 }
 
 /// Stop every box, drop the secrets and remove the firewall rules.

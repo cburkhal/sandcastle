@@ -6,7 +6,7 @@ Context for Claude Code working in this repo. Read this file fully before making
 - Design doc (source of the decisions below): https://claude.ai/artifact/Fede71J8PTPMntET8ztjJs
 - This file is newer than the design doc where they differ (clone-and-fetch instead of a read-write repo mount, OpenCode 2.x, pf rule, order of `up`).
 - Host setup (installing Apple `container` and the Bitwarden CLI, storing the LiteLLM key): see `README.md`.
-- Status as of 2026-12-06: **v0.4.0**: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
+- Status as of 2026-12-07: **v0.4.1**: a folder of repos in one box (2.5). v0.4.0: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
 
 ---
 
@@ -149,6 +149,7 @@ Mechanism (verified by spike item 7, confirmed by the owner):
 - Fetch: the host runs `git upload-pack` inside the box through the runtime module's exec, so Git's server side also runs in the box and the host only parses the pack stream. In the spike: `git -c protocol.ext.allow=always fetch "ext::container exec -i <box> git upload-pack /workspace/repo" '+refs/heads/*:refs/remotes/sandcastle/*'`. The `ext` transport is enabled for that one command only; exec needs `-i`.
 - Sync host to box: the agent runs `git fetch` from the read-only source mount. `up` does this once at every start; the agent's own branches are left alone.
 - No host repo (owner decision, 2026-11-13): a box belongs to a folder. If the folder is not inside a Git repo, nothing is mounted from it and `/workspace/repo` starts empty; the agent can `git init` or clone there. `fetch` then needs a host repo to fetch into and says so; after `git init` in the host folder it works. A later `up` mounts the new `.git` and prints a note if the box's repo has no matching `origin`.
+- Folder of repos (owner decision, 2026-12-06): a folder that is not a repo but holds repos one level down (not deeper) gets all of them. Each repo's `.git` is mounted read-only at `/source-<name>.git` and cloned to `/workspace/repo/<name>`; the agent starts in `/workspace/repo` and sees the folders as on the Mac (`git::sources`). Hidden folders and links are not followed; a repo whose folder name has characters other than letters, digits, `.`, `_`, `-`, or that fails the credential check, is left out with a note (`Plan::notes`, printed by `up`, a notice in the app) and does not stop the box. `fetch` fetches every repo into its own host repo; each clone's push URL is `sandcastle::<name>`, so the helper sends `<name>:<branch>` (`origin:<branch>` for a box with one repo) and requests, reviews and publishing are per repo (`Request::repo`, `sandcastle push <branch> --repo <name>`). `fetch`, `push` and `push-mode` run inside one of those repos find the folder's box (`state::find_box`); `up` there still makes a box for that repo alone. Verified on the Mac (owner, 2026-12-07): `e2e/run.sh --firewall` with a SHA-256 repo in the folder, and the owner's own folder of two GitHub repos (both clones, fetch, a push published from one). Repos may be SHA-1 or SHA-256, each on its own; Git refuses to push between the two formats, which shows up when a SHA-1 local repo meets a SHA-256 GitHub repo (owner, 2026-12-07).
 - As built: the clone is `/workspace/repo` and the agent starts in it. `fetch` needs the box to be running, because the workspace volume cannot be attached anywhere else. `up` refuses a repo whose `.git` is a file (linked worktree, submodule) or whose `.git/config` has an HTTP(S) URL with a user name or token, or an `extraheader`.
 
 #### Push: the Mac publishes for the box (v0.3, owner decisions 2026-11-13)
@@ -291,7 +292,7 @@ In v1, `up` runs in the foreground: the relay lives as long as that terminal; Ct
 | `sandcastle down [path]` | Stops box and relay, removes the pf rules; keeps the home and workspace volumes |
 | `sandcastle ls` | Lists boxes: repo, port, status, image digest |
 | `sandcastle fetch [path]` | Fetches the box's commits into the host repo under `refs/remotes/sandcastle/*`; the user merges and pushes with plain Git |
-| `sandcastle push [branch] [--review\|--deny] [--path p]` | Lists the agent's push requests, or fetches a branch and pushes it from the Mac as `sandcastle/<branch>` |
+| `sandcastle push [branch] [--review\|--deny] [--repo name] [--path p]` | Lists the agent's push requests, or fetches a branch and pushes it from the Mac as `sandcastle/<branch>`; `--repo` picks the repo in a box with several |
 | `sandcastle push-mode [off\|ask\|always] [--path p]` | Shows or sets what `git push` in the box leads to (default `ask`) |
 | `sandcastle claude-login [--path p]` | Logs a running Claude Code box in to the owner's subscription, once per box |
 | `sandcastle claude [--path p]` | Claude Code on this terminal, inside the running box |
@@ -401,6 +402,7 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | Distribution: signed app as a Homebrew cask in a tap, CLI inside the app bundle | One install for both; owner is setting up a Developer ID |
 | The admin prompt per session stays, as a fingerprint (2026-11-13) | A registered privileged helper (`SMAppService`) is the app-like answer but days of work; a passwordless sudo rule was declined again |
 | A box keeps its folder (2026-11-13) | It is the source (read-only `.git`), the destination of fetch and push, and the box's name; a box without one could hand nothing over |
+| A folder that holds repos one level down gets all of them in one box, fetch and push per repo (2026-12-06) | Owner: the agent needs two repos at once (a stack and its tests). One level only, so the scan stays predictable; every repo still comes in only as a read-only `.git` |
 | Push is done by the Mac with the owner's Git setup, not by a token in the relay (2026-11-13) | No new secret, any remote, no Git protocol in the relay |
 | Push modes per box: `off`, `ask` (default), `always`; published as `sandcastle/<branch>`; the agent's push returns at once (2026-11-13) | Owner decisions |
 | The app shows a setup list and installs no third-party tool; it explains with a link or a command to copy (2026-12-05) | A `.dmg` install had no CLI on the `PATH` and no hint about `container` or `bw`; running privileged installers from the app would widen what it can do |
@@ -435,7 +437,7 @@ Do not silently decide these. Ask the owner, or implement the proposal and flag 
 
 ## 9. Current status and next steps
 
-**Status:** v0.4.0 (2026-12-06); v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
+**Status:** v0.4.1 (2026-12-07); v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
 
 **Step 1: manual spike. Done on 2026-11-12**, results and evidence in `spike/NOTES.md`. All nine items ran with Apple `container` 1.7.1 and OpenCode 2.2.7:
 

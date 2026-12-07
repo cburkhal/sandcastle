@@ -648,9 +648,12 @@ function renderPublishing(box, working) {
     const row = document.createElement("div");
     row.className = "row";
     const label = document.createElement("span");
+    // In a box whose folder holds several repos, each request names its repo.
+    const repo = request.repo ?? null;
+    const what = repo ? `${repo}: ${request.branch}` : request.branch;
     const branch = document.createElement("span");
     branch.className = "mono";
-    branch.textContent = request.branch;
+    branch.textContent = what;
     label.append(branch);
     if (request.reason) {
       const reason = document.createElement("span");
@@ -658,7 +661,7 @@ function renderPublishing(box, working) {
       reason.textContent = request.reason.charAt(0).toUpperCase() + request.reason.slice(1);
       label.append(reason);
     }
-    const shown = reviewed !== null && reviewed.box === box.name && reviewed.branch === request.branch;
+    const shown = reviewed !== null && reviewed.box === box.name && reviewed.repo === repo && reviewed.branch === request.branch;
     const actions = document.createElement("span");
     actions.className = "actions";
     const button = (text, className, onClick) => {
@@ -671,31 +674,32 @@ function renderPublishing(box, working) {
       return b;
     };
     const review = button("Review", "", () => run(
-      { busy: `Fetching ${request.branch} from the box.`, failed: `Could not review ${request.branch}`, kind: "review" },
+      { busy: `Fetching ${what} from the box.`, failed: `Could not review ${what}`, kind: "review" },
       async () => {
-        const summary = await invoke("review_push", { name: box.name, branch: request.branch });
+        const summary = await invoke("review_push", { name: box.name, repo, branch: request.branch });
         const lines = summary.commits.length
           ? [`${summary.commits.length} new commit(s) on ${summary.branch}:`, ...summary.commits.map((c) => `  ${c}`), "", summary.stat]
           : [`Nothing new on ${summary.branch}: every commit is already in your repository or on its remote.`];
         if (summary.touches_ci) lines.push("", "WARNING: these commits change CI configuration. CI may run them with its secrets once published.");
-        lines.push("", `Read the changes in a terminal: git log -p sandcastle/${summary.branch} --not --branches --remotes`);
-        reviewed = { box: box.name, branch: request.branch, text: lines.join("\n") };
+        const where = repo ? ` in ${repo}` : "";
+        lines.push("", `Read the changes in a terminal${where}: git log -p sandcastle/${summary.branch} --not --branches --remotes`);
+        reviewed = { box: box.name, repo, branch: request.branch, text: lines.join("\n") };
       },
     ));
     review.setAttribute("aria-pressed", String(shown));
     actions.append(
       review,
       button("Publish", "publish", () => run(
-        { busy: `Publishing ${request.branch} from this Mac.`, failed: `Could not publish ${request.branch}`, kind: "publish" },
+        { busy: `Publishing ${what} from this Mac.`, failed: `Could not publish ${what}`, kind: "publish" },
         async () => {
-          addNotices([await invoke("approve_push", { name: box.name, branch: request.branch })]);
+          addNotices([await invoke("approve_push", { name: box.name, repo, branch: request.branch })]);
           reviewed = null;
         },
       )),
       button("Drop", "", () => run(
-        { busy: "Dropping the request.", failed: `Could not drop the request for ${request.branch}`, kind: "deny" },
+        { busy: "Dropping the request.", failed: `Could not drop the request for ${what}`, kind: "deny" },
         async () => {
-          await invoke("deny_push", { name: box.name, branch: request.branch });
+          await invoke("deny_push", { name: box.name, repo, branch: request.branch });
           reviewed = null;
         },
       )),

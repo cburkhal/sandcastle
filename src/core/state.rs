@@ -174,6 +174,23 @@ pub fn box_root(start: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The box a path belongs to, for commands on an existing box: the folder
+/// from [`box_root`], unless that is a repo directly inside the folder of an
+/// existing box, which then holds it. Returns the box's folder and, in that
+/// case, the repo's folder name. Starting a box (`up`) uses `box_root`, so a
+/// repo can still get a box of its own.
+pub fn find_box(home: &Path, start: &Path) -> Result<(PathBuf, Option<String>)> {
+    let root = box_root(start)?;
+    if load(home, &box_name(&root))?.is_none() {
+        if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+            if !is_repo(parent) && load(home, &box_name(parent))?.is_some() {
+                return Ok((parent.to_path_buf(), Some(name.to_string_lossy().into_owned())));
+            }
+        }
+    }
+    Ok((root, None))
+}
+
 /// Whether `root` is the top of a Git checkout.
 pub fn is_repo(root: &Path) -> bool {
     root.join(".git").exists()
@@ -225,6 +242,32 @@ mod tests {
         assert!(box_name(Path::new("/x/---")).starts_with("sc-repo-"));
         let long = box_name(Path::new("/x/a-very-long-repository-name-that-keeps-going"));
         assert!(long.len() <= 3 + 24 + 1 + 8, "{long}");
+    }
+
+    #[test]
+    fn a_repo_in_a_boxed_folder_finds_that_box() {
+        let base = std::env::temp_dir().join(format!("sandcastle-find-test-{}", std::process::id()));
+        let home = base.join("home");
+        let folder = base.join("lowtide");
+        fs::create_dir_all(folder.join("stack/.git")).unwrap();
+        fs::create_dir_all(folder.join("stack/src")).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        // No box yet: the repo is its own.
+        assert_eq!(find_box(&home, &folder.join("stack/src")).unwrap(), (folder.join("stack"), None));
+        let record = BoxRecord {
+            name: box_name(&folder),
+            repo: folder.clone(),
+            image_digest: String::new(),
+            ui_port: None,
+            push: PushMode::Ask,
+            vendor: None,
+            extra_hosts: Vec::new(),
+            agent: None,
+        };
+        save(&home, &record).unwrap();
+        assert_eq!(find_box(&home, &folder.join("stack/src")).unwrap(), (folder.clone(), Some("stack".into())));
+        assert_eq!(find_box(&home, &folder).unwrap(), (folder.clone(), None));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

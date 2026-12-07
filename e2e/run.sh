@@ -27,8 +27,21 @@ expect_text() { if printf '%s' "$3" | grep -qF -- "$2"; then pass "$1"; else fai
 expect_no_text() { if printf '%s' "$3" | grep -qF -- "$2"; then fail "$1"; else pass "$1"; fi; }
 
 step "Build"
-(cd "$ROOT" && cargo build --release --quiet) || { echo "build failed"; exit 1; }
-BIN="$ROOT/target/release/sandcastle"
+# SANDCASTLE_BIN checks a binary that is already built, such as the CLI in an
+# installed app: no Rust needed. Otherwise the checkout is built with cargo.
+APP_CLI="/Applications/sandcastle.app/Contents/MacOS/sandcastle"
+if [ -n "${SANDCASTLE_BIN:-}" ]; then
+  BIN="$SANDCASTLE_BIN"
+elif command -v cargo >/dev/null; then
+  (cd "$ROOT" && cargo build --release --quiet) || { echo "build failed"; exit 1; }
+  BIN="$ROOT/target/release/sandcastle"
+elif [ -x "$APP_CLI" ]; then
+  BIN="$APP_CLI"
+  note "cargo not found: checking the CLI of the installed app"
+else
+  echo "cargo not found and no app installed; set SANDCASTLE_BIN to a sandcastle binary"; exit 1
+fi
+note "checking $("$BIN" --version) at $BIN"
 
 WORK="$(mktemp -d)"
 REAL_HOME="$HOME"
@@ -268,6 +281,75 @@ if grep -q 'http://127\.0\.0\.1:[0-9]*/' "$PLAIN_LOG"; then
   expect_ok "reset succeeds" bash -c "cd '$PLAIN' && '$BIN' reset --yes"
 else
   fail "up starts a box for a plain folder"; cat "$PLAIN_LOG"
+fi
+
+step "A folder that holds repositories"
+FOLDER="$WORK/repos-folder"
+# tests uses SHA-256 object IDs, as repos created on GitHub with that option do.
+format() { [ "$1" = tests ] && echo sha256 || echo sha1; }
+for name in stack tests "has space" deep/inner; do
+  git init --quiet -b main --object-format="$(format "$name")" "$FOLDER/$name"
+  echo "$name" >"$FOLDER/$name/tracked.txt"
+  git -C "$FOLDER/$name" add tracked.txt
+  git -C "$FOLDER/$name" -c user.name=e2e -c user.email=e2e@example.invalid commit --quiet -m "first in $name"
+done
+echo "SECRET=never-in-the-box" >"$FOLDER/stack/.env"
+for name in stack tests; do
+  git init --quiet --bare --object-format="$(format "$name")" "$WORK/remote-$name.git"
+  git -C "$FOLDER/$name" remote add origin "$WORK/remote-$name.git"
+  git -C "$FOLDER/$name" push --quiet origin main
+done
+FOLDER_LOG="$WORK/up-folder.log"
+(cd "$FOLDER" && SANDCASTLE_E2E_KEY="$KEY" exec "$BIN" "${UP_ARGS[@]}") >"$FOLDER_LOG" 2>&1 &
+UP_PID=$!
+REPO="$FOLDER"   # cleanup resets this box
+for _ in $(seq 1 240); do
+  grep -q 'http://127\.0\.0\.1:[0-9]*/' "$FOLDER_LOG" && break
+  kill -0 "$UP_PID" 2>/dev/null || break
+  sleep 0.5
+done
+if grep -q 'http://127\.0\.0\.1:[0-9]*/' "$FOLDER_LOG"; then
+  pass "up starts a box for a folder of repositories"
+  BOX="$(cd "$FOLDER" && "$BIN" ls | awk '$1 ~ /^sc-repos-folder/ {print $1}')"
+  in_dir() { local dir="$1"; shift; (cd "$dir" && "$BIN" "$@") 2>&1; }
+  push_from() { box bash -c "cd /workspace/repo/$1 && PATH=/etc/sandcastle/bin:\$PATH git push origin $2" 2>&1; }
+  expect_text "up names both repositories" "stack, tests" "$(cat "$FOLDER_LOG")"
+  expect_text "a repository with an unusable folder name is left out with a note" "has space: left out" "$(cat "$FOLDER_LOG")"
+  expect_ok "stack is cloned into its own folder" box test -f /workspace/repo/stack/tracked.txt
+  expect_ok "tests is cloned into its own folder" box test -f /workspace/repo/tests/tracked.txt
+  expect_text "the SHA-256 repository is cloned as SHA-256" sha256 "$(box git -C /workspace/repo/tests rev-parse --show-object-format 2>&1)"
+  expect_fail "a repository two levels down is not in the box" box test -e /workspace/repo/deep
+  expect_fail "the left-out repository is not in the box" box test -e "/workspace/repo/has space"
+  expect_fail "untracked .env is not in the box" box test -e /workspace/repo/stack/.env
+  expect_fail "source mounts are read-only" box touch /source-stack.git/x
+  expect_text "the agent is told about both folders" '`stack`, `tests`' "$(box cat /etc/sandcastle/instructions.md)"
+
+  box bash -c 'cd /workspace/repo/stack && git checkout --quiet -b s-work && echo s >s.txt && git add s.txt && git commit --quiet -m "stack commit"'
+  box bash -c 'cd /workspace/repo/tests && git checkout --quiet -b t-work && echo t >t.txt && git add t.txt && git commit --quiet -m "tests commit"'
+  OUT="$(in_dir "$FOLDER" fetch)"
+  expect_text "fetch lists the stack branch by repository" "stack: sandcastle/s-work" "$OUT"
+  expect_text "fetch lists the tests branch by repository" "tests: sandcastle/t-work" "$OUT"
+  expect_text "stack's commit arrives in the stack repository" "stack commit" "$(git -C "$FOLDER/stack" log -1 --format=%s sandcastle/s-work 2>&1)"
+  expect_text "tests' commit arrives in the tests repository" "tests commit" "$(git -C "$FOLDER/tests" log -1 --format=%s sandcastle/t-work 2>&1)"
+  expect_fail "stack's branch is not in the tests repository" git -C "$FOLDER/tests" rev-parse --verify --quiet sandcastle/s-work
+  expect_ok "fetch inside one of the repositories finds the folder's box" bash -c "cd '$FOLDER/stack' && '$BIN' fetch"
+
+  OUT="$(push_from tests t-work)"
+  expect_text "a push from a repository folder waits for the owner" "waits for their approval" "$OUT"
+  expect_text "the request names its repository" "tests: t-work" "$(in_dir "$FOLDER" push)"
+  expect_ok "the owner publishes it without naming the repository (only one asked)" in_dir "$FOLDER" push t-work
+  expect_text "it lands on the tests repository's remote" "refs/heads/sandcastle/t-work" "$(git -C "$WORK/remote-tests.git" for-each-ref --format='%(refname)')"
+  expect_no_text "nothing lands on the stack repository's remote" "sandcastle/" "$(git -C "$WORK/remote-stack.git" for-each-ref --format='%(refname)')"
+  push_from stack s-work >/dev/null
+  expect_ok "inside the stack repository, push publishes its request" in_dir "$FOLDER/stack" push s-work
+  expect_text "it lands on the stack repository's remote" "refs/heads/sandcastle/s-work" "$(git -C "$WORK/remote-stack.git" for-each-ref --format='%(refname)')"
+  expect_text "a push for a repository the box does not have is refused" "rejected" \
+    "$(box bash -c 'cd /workspace/repo/stack && PATH=/etc/sandcastle/bin:$PATH git -c remote.origin.pushurl=sandcastle::other push origin s-work' 2>&1)"
+  expect_fail "the host working trees are untouched" bash -c "test -e '$FOLDER/stack/s.txt' || test -e '$FOLDER/tests/t.txt'"
+  kill -INT "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+  expect_ok "reset succeeds" bash -c "cd '$FOLDER' && '$BIN' reset --yes"
+else
+  fail "up starts a box for a folder of repositories"; cat "$FOLDER_LOG"
 fi
 
 printf '\n%d failed check(s)\n' "$FAILS"

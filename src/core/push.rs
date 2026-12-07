@@ -7,8 +7,8 @@
 //! means: the Mac fetches the branch from the box (as `sandcastle fetch`
 //! does) and pushes it with the owner's own Git setup to
 //! `sandcastle/<branch>` on the owner's remote. The agent chooses nothing
-//! but the name of one of its branches; it can never touch another branch
-//! of the remote.
+//! but the name of one of its branches (and, in a box with several repos,
+//! which of them); it can never touch another branch of the remote.
 //!
 //! Known limit: once a branch is on the remote, CI that runs on pushes runs
 //! the agent's code with the secrets those workflows have. `always` mode
@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::git::{self, REMOTE};
+use super::git::{self, Source, REMOTE};
 use super::lifecycle::App;
 use super::state::{self, PushMode};
 use crate::relay::log::Log;
@@ -46,6 +46,10 @@ const CI_PATHS: [&str; 10] = [
 /// A branch the agent asked to publish and the owner has not decided on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
+    /// The repo, by folder name, in a box that holds several; `None` for
+    /// the box's only repo.
+    #[serde(default)]
+    pub repo: Option<String>,
     pub branch: String,
     /// Seconds since 1970.
     pub requested_at: u64,
@@ -115,19 +119,33 @@ fn store(home: &Path, box_name: &str, requests: &[Request]) -> Result<()> {
     Ok(())
 }
 
-fn enqueue(home: &Path, box_name: &str, branch: &str, reason: Option<String>) -> Result<()> {
+impl Request {
+    fn is(&self, repo: Option<&str>, branch: &str) -> bool {
+        self.repo.as_deref() == repo && self.branch == branch
+    }
+}
+
+/// A branch as the owner reads it: `<repo>: <branch>` in a box with several repos.
+pub fn label(repo: Option<&str>, branch: &str) -> String {
+    match repo {
+        Some(repo) => format!("{repo}: {branch}"),
+        None => branch.to_string(),
+    }
+}
+
+fn enqueue(home: &Path, box_name: &str, repo: Option<&str>, branch: &str, reason: Option<String>) -> Result<()> {
     let mut requests = pending(home, box_name)?;
-    requests.retain(|request| request.branch != branch);
+    requests.retain(|request| !request.is(repo, branch));
     let requested_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    requests.push(Request { branch: branch.to_string(), requested_at, reason });
+    requests.push(Request { repo: repo.map(str::to_string), branch: branch.to_string(), requested_at, reason });
     store(home, box_name, &requests)
 }
 
 /// Forget a request: the owner denied it, or it was carried out.
-pub fn dismiss(home: &Path, box_name: &str, branch: &str) -> Result<()> {
+pub fn dismiss(home: &Path, box_name: &str, repo: Option<&str>, branch: &str) -> Result<()> {
     let mut requests = pending(home, box_name)?;
     let before = requests.len();
-    requests.retain(|request| request.branch != branch);
+    requests.retain(|request| !request.is(repo, branch));
     if requests.len() != before {
         store(home, box_name, &requests)?;
     }
@@ -139,7 +157,8 @@ fn refused_path(home: &Path, box_name: &str) -> PathBuf {
 }
 
 /// Branches the agent tried to push since the box started while pushing was
-/// off, so a front end can tell the owner that there is work to fetch.
+/// off, so a front end can tell the owner that there is work to fetch. Each
+/// as a [`label`].
 pub fn refused(home: &Path, box_name: &str) -> Vec<String> {
     fs::read_to_string(refused_path(home, box_name))
         .ok()
@@ -175,39 +194,59 @@ pub fn set_mode(home: &Path, box_name: &str, mode: PushMode) -> Result<()> {
 pub struct Gate {
     home: PathBuf,
     box_name: String,
-    repo: PathBuf,
-    /// See [`git::upload_pack_command`].
-    server: Vec<String>,
+    /// The box's repos, each with the command that fetches from its clone
+    /// (see [`git::upload_pack_command`]).
+    repos: Vec<(Source, Vec<String>)>,
     log: Log,
 }
 
 impl Gate {
-    pub fn new(cx: &App, box_name: &str, repo: &Path, log: Log) -> Self {
+    pub fn new(cx: &App, box_name: &str, sources: &[Source], log: Log) -> Self {
         // What was refused in an earlier run is old news.
         let _ = fs::remove_file(refused_path(cx.home, box_name));
         Gate {
             home: cx.home.to_path_buf(),
             box_name: box_name.to_string(),
-            repo: repo.to_path_buf(),
-            server: git::upload_pack_command(cx, box_name),
+            repos: sources.iter().map(|source| (source.clone(), git::upload_pack_command(cx, box_name, source))).collect(),
             log,
         }
     }
 
-    /// The agent asks to publish `branch`. Blocking: in `always` mode this
+    /// The agent asks to publish a branch. `request` is `<repo>:<branch>`,
+    /// as the helper in the box sends it: the repo is `origin` for the box's
+    /// only repo, else a folder name. Blocking: in `always` mode this
     /// fetches and pushes.
-    pub fn request(&self, branch: &str) -> Answer {
+    pub fn request(&self, request: &str) -> Answer {
+        let (repo, branch) = request.split_once(':').unwrap_or((git::ONE_REPO, request));
         if !valid_branch(branch) {
             self.log.refused("push: refused a request with an unusable branch name");
             return Answer::Refused(
                 "This is not a branch name sandcastle can publish. Use letters, digits, '.', '_', '-' and '/'.".into(),
             );
         }
-        match self.decide(branch) {
+        let found = self.repos.iter().find(|(source, _)| match &source.name {
+            None => repo == git::ONE_REPO,
+            Some(name) => name == repo,
+        });
+        let Some((source, server)) = found else {
+            if self.repos.is_empty() {
+                return Answer::Refused(
+                    "The owner's folder is not a Git repository, so there is nowhere to publish from. Tell the user.".into(),
+                );
+            }
+            self.log.refused("push: refused a request for a repository the box does not have");
+            let names: Vec<&str> = self.repos.iter().filter_map(|(source, _)| source.name.as_deref()).collect();
+            return Answer::Refused(format!(
+                "This box has no repository to publish this from. Run `git push origin <branch>` inside one of: {}.",
+                names.join(", ")
+            ));
+        };
+        let repo = source.name.as_deref();
+        match self.decide(source, server, branch) {
             Ok(answer) => answer,
             Err(error) => {
                 // The reason may name host paths or the remote; it stays on the host.
-                self.log.line(&format!("push: publishing {branch} failed: {error:#}"));
+                self.log.line(&format!("push: publishing {} failed: {error:#}", label(repo, branch)));
                 Answer::Failed(format!(
                     "Publishing {branch} failed on the owner's Mac. The owner sees the reason; tell them. Do not retry."
                 ))
@@ -215,11 +254,15 @@ impl Gate {
         }
     }
 
-    fn decide(&self, branch: &str) -> Result<Answer> {
+    fn decide(&self, source: &Source, server: &[String], branch: &str) -> Result<Answer> {
+        let repo = source.name.as_deref();
+        let what = label(repo, branch);
+        let host = source.host_repo();
         let wait = |reason: Option<String>| -> Result<Answer> {
-            enqueue(&self.home, &self.box_name, branch, reason.clone())?;
+            enqueue(&self.home, &self.box_name, repo, branch, reason.clone())?;
+            let option = repo.map(|repo| format!(" --repo {repo}")).unwrap_or_default();
             self.log.line(&format!(
-                "push: the agent asks to publish branch {branch}{}. Review and approve: sandcastle push {branch}",
+                "push: the agent asks to publish branch {what}{}. Review and approve: sandcastle push {branch}{option}",
                 reason.map(|reason| format!(" ({reason})")).unwrap_or_default()
             ));
             Ok(Answer::Queued(format!(
@@ -229,25 +272,22 @@ impl Gate {
         };
         match mode(&self.home, &self.box_name)? {
             PushMode::Off => {
-                self.log.refused(&format!("push: refused branch {branch}: publishing is off for this box"));
-                note_refused(&self.home, &self.box_name, branch)?;
+                self.log.refused(&format!("push: refused branch {what}: publishing is off for this box"));
+                note_refused(&self.home, &self.box_name, &what)?;
                 Ok(Answer::Refused(
                     "Publishing is off for this box. Commit your work; the owner takes it with `sandcastle fetch`. Do not retry."
                         .into(),
                 ))
             }
-            _ if !state::is_repo(&self.repo) => Ok(Answer::Refused(
-                "The owner's folder is not a Git repository, so there is nowhere to publish from. Tell the user.".into(),
-            )),
             PushMode::Ask => wait(None),
             PushMode::Always => {
-                git::fetch_with(&self.repo, &self.server)?;
-                if summarize(&self.repo, branch)?.touches_ci {
+                git::fetch_with(host, server)?;
+                if summarize(host, branch)?.touches_ci {
                     return wait(Some("it changes CI configuration".into()));
                 }
-                let published = push_to_remote(&self.repo, branch)?;
-                dismiss(&self.home, &self.box_name, branch)?;
-                self.log.line(&format!("push: published {branch} as {} on {}", published.branch, published.remote));
+                let published = push_to_remote(host, branch)?;
+                dismiss(&self.home, &self.box_name, repo, branch)?;
+                self.log.line(&format!("push: published {what} as {} on {}", published.branch, published.remote));
                 Ok(Answer::Published(format!("Published as {} on the owner's remote.", published.branch)))
             }
         }
@@ -355,38 +395,55 @@ fn push_to_remote(repo: &Path, branch: &str) -> Result<Published> {
     Ok(Published { remote, branch: published, output: said })
 }
 
-fn running_box(cx: &App, path: &Path) -> Result<(PathBuf, String)> {
-    let repo = state::box_root(path)?;
-    let name = state::box_name(&repo);
-    if !state::is_repo(&repo) {
-        bail!("{} is not a Git repository, so there is nothing to publish from", repo.display());
+/// The repo of the box's folder `root` that `repo` names: a folder name in
+/// a box with several repos, nothing for a box with one.
+pub fn pick(sources: &[Source], repo: Option<&str>) -> Result<Source> {
+    let names: Vec<&str> = sources.iter().filter_map(|source| source.name.as_deref()).collect();
+    match (sources, repo) {
+        ([], _) => bail!("the box's folder is not a Git repository and holds none, so there is nothing to publish from"),
+        ([only], None) => Ok(only.clone()),
+        (_, None) => bail!("this box holds several repositories ({}); say which one with --repo", names.join(", ")),
+        (_, Some(repo)) => sources
+            .iter()
+            .find(|source| source.name.as_deref() == Some(repo))
+            .cloned()
+            .ok_or_else(|| anyhow!("this box has no repository named {repo} (it has: {})", names.join(", "))),
     }
+}
+
+/// The running box for `path` and the repo the owner means: `repo`, or the
+/// one `path` is in.
+fn running_box(cx: &App, path: &Path, repo: Option<&str>) -> Result<(String, Source)> {
+    let (root, inside) = state::find_box(cx.home, path)?;
+    let name = state::box_name(&root);
+    let source = pick(&git::sources(&root)?.0, repo.or(inside.as_deref()))?;
     if cx.runtime.inspect(&name)?.state != BoxState::Running {
         bail!("box {name} is not running; its branches can only be read while it runs");
     }
-    Ok((repo, name))
+    Ok((name, source))
 }
 
 /// Fetch from the box and describe what publishing `branch` would add.
-pub fn review(cx: &App, path: &Path, branch: &str) -> Result<Summary> {
+pub fn review(cx: &App, path: &Path, repo: Option<&str>, branch: &str) -> Result<Summary> {
     if !valid_branch(branch) {
         bail!("\"{branch}\" is not a branch name sandcastle can publish");
     }
-    let (repo, name) = running_box(cx, path)?;
-    git::fetch_with(&repo, &git::upload_pack_command(cx, &name))?;
-    summarize(&repo, branch)
+    let (name, source) = running_box(cx, path, repo)?;
+    git::fetch_with(source.host_repo(), &git::upload_pack_command(cx, &name, &source))?;
+    summarize(source.host_repo(), branch)
 }
 
 /// The owner publishes `branch`, with or without a request from the agent.
-pub fn approve(cx: &App, path: &Path, branch: &str) -> Result<Published> {
+pub fn approve(cx: &App, path: &Path, repo: Option<&str>, branch: &str) -> Result<Published> {
     if !valid_branch(branch) {
         bail!("\"{branch}\" is not a branch name sandcastle can publish");
     }
-    let (repo, name) = running_box(cx, path)?;
-    git::fetch_with(&repo, &git::upload_pack_command(cx, &name))?;
-    summarize(&repo, branch)?;
-    let published = push_to_remote(&repo, branch)?;
-    dismiss(cx.home, &name, branch)?;
+    let (name, source) = running_box(cx, path, repo)?;
+    let host = source.host_repo();
+    git::fetch_with(host, &git::upload_pack_command(cx, &name, &source))?;
+    summarize(host, branch)?;
+    let published = push_to_remote(host, branch)?;
+    dismiss(cx.home, &name, source.name.as_deref(), branch)?;
     Ok(published)
 }
 
@@ -394,7 +451,7 @@ pub fn approve(cx: &App, path: &Path, branch: &str) -> Result<Published> {
 /// push mode: `git push` itself answers with what happened.
 /// `own_login`: the agent keeps its own login to its model service in the
 /// box (Claude Code); the text then names that one exception.
-pub fn instructions(has_source: bool, allowed_hosts: &[String], own_login: bool) -> String {
+pub fn instructions(sources: &[Source], allowed_hosts: &[String], own_login: bool) -> String {
     let credentials = if own_login {
         "- There are no credentials here apart from your own login to your model service: no Git credentials, no \
          SSH keys, no API keys. Never read, print or copy that login. Do not ask for other credentials and do not \
@@ -403,27 +460,43 @@ pub fn instructions(has_source: bool, allowed_hosts: &[String], own_login: bool)
         "- There are no credentials here: no Git credentials, no SSH keys, no API keys. Do not ask for them and do \
          not try to configure them.\n"
     };
-    let git = if has_source {
-        format!(
+    let names: Vec<String> = sources.iter().filter_map(|source| source.name.as_ref()).map(|name| format!("`{name}`")).collect();
+    let handover = format!(
+        "- The owner sees only what you commit. Uncommitted changes are invisible to them. Work on a branch with \
+         a descriptive name and commit when a piece of work is done.\n\
+         - To hand work over, run `git push origin <branch>`{where_}. This does not push from here: it asks the owner's \
+         Mac to publish your branch as `{REMOTE}/<branch>` on the owner's remote{of_it}. The answer says what happened: \
+         published, waiting for the owner's approval, or publishing is off for this box. In the last two cases \
+         do not retry; tell the user which branch is ready. The owner can also take your commits without a push.\n\
+         - You cannot change `main` or any other branch of the owner's remote, and you cannot open pull requests. \
+         After a successful push, tell the user the branch name so they can open one.\n",
+        where_ = if names.is_empty() { "" } else { " inside the repository's folder" },
+        of_it = if names.is_empty() { "" } else { " for that repository" },
+    );
+    let git = match sources {
+        [] => "## Git\n\n\
+               - The owner's folder is not a Git repository, so your working directory started empty. You can create a \
+               repository with `git init` or clone a public one.\n\
+               - The owner sees only what you commit, once their folder is a Git repository too. Tell the user when work \
+               is committed.\n"
+            .to_string(),
+        [one] if one.name.is_none() => format!(
             "## Git\n\n\
              - Your working directory is your own clone of the owner's repository. The remote `origin` is a read-only \
              copy of the owner's repository on their Mac: `git fetch origin` brings in their newest commits.\n\
-             - The owner sees only what you commit. Uncommitted changes are invisible to them. Work on a branch with \
-             a descriptive name and commit when a piece of work is done.\n\
-             - To hand work over, run `git push origin <branch>`. This does not push from here: it asks the owner's \
-             Mac to publish your branch as `{REMOTE}/<branch>` on the owner's remote. The answer says what happened: \
-             published, waiting for the owner's approval, or publishing is off for this box. In the last two cases \
-             do not retry; tell the user which branch is ready. The owner can also take your commits without a push.\n\
-             - You cannot change `main` or any other branch of the owner's remote, and you cannot open pull requests. \
-             After a successful push, tell the user the branch name so they can open one.\n"
-        )
-    } else {
-        "## Git\n\n\
-         - The owner's folder is not a Git repository, so your working directory started empty. You can create a \
-         repository with `git init` or clone a public one.\n\
-         - The owner sees only what you commit, once their folder is a Git repository too. Tell the user when work \
-         is committed.\n"
-            .to_string()
+             {handover}"
+        ),
+        _ => format!(
+            "## Git\n\n\
+             - Your working directory holds your own clones of the owner's repositories, one folder each: {}. In each, \
+             the remote `origin` is a read-only copy of that repository on the owner's Mac: `git fetch origin` brings \
+             in their newest commits.\n\
+             - The working directory itself is not a repository, and the owner does not see files outside these \
+             folders. If you create another repository here, tell the user: it reaches them only once it is a \
+             repository in their folder too.\n\
+             {handover}",
+            names.join(", ")
+        ),
     };
     format!(
         "# You are working inside a sandcastle box\n\n\
@@ -450,14 +523,18 @@ pub const HELPER_NAME: &str = "git-remote-sandcastle";
 const HELPER: &str = r#"#!/bin/bash
 # Installed by sandcastle. `git push` to a sandcastle:: URL asks the owner's
 # Mac to publish the branch; this box has no credentials and pushes nothing.
+# Git calls this with the remote and the URL after `sandcastle::`, which
+# names the repo: `origin` for the box's only one, else its folder name.
+repo="$2"
+
 ask() {
-  local branch="$1" response head
+  local request="$repo:$1" response head
   if ! exec 3<>/dev/tcp/@HOST@/@PORT@; then
     status=0 message="sandcastle on the owner's Mac did not answer."
     return
   fi
   printf 'POST /push HTTP/1.1\r\nHost: @HOST@:@PORT@\r\nContent-Type: text/plain\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
-    "${#branch}" "$branch" >&3
+    "${#request}" "$request" >&3
   response="$(cat <&3)"
   exec 3<&- 3>&-
   head="${response%%$'\r'*}"
@@ -537,13 +614,18 @@ mod tests {
     fn requests_queue_once_per_branch_and_can_be_dismissed() {
         let home = home("queue");
         assert!(pending(&home, "sc-a").unwrap().is_empty());
-        enqueue(&home, "sc-a", "one", None).unwrap();
-        enqueue(&home, "sc-a", "two", Some("it changes CI configuration".into())).unwrap();
-        enqueue(&home, "sc-a", "one", None).unwrap();
-        let branches: Vec<String> = pending(&home, "sc-a").unwrap().into_iter().map(|r| r.branch).collect();
-        assert_eq!(branches, ["two", "one"]);
-        dismiss(&home, "sc-a", "two").unwrap();
-        dismiss(&home, "sc-a", "missing").unwrap();
+        enqueue(&home, "sc-a", None, "one", None).unwrap();
+        enqueue(&home, "sc-a", None, "two", Some("it changes CI configuration".into())).unwrap();
+        enqueue(&home, "sc-a", None, "one", None).unwrap();
+        enqueue(&home, "sc-a", Some("stack"), "one", None).unwrap();
+        let branches: Vec<String> =
+            pending(&home, "sc-a").unwrap().into_iter().map(|r| label(r.repo.as_deref(), &r.branch)).collect();
+        assert_eq!(branches, ["two", "one", "stack: one"]);
+        dismiss(&home, "sc-a", None, "two").unwrap();
+        dismiss(&home, "sc-a", None, "missing").unwrap();
+        dismiss(&home, "sc-a", Some("other"), "one").unwrap();
+        assert_eq!(pending(&home, "sc-a").unwrap().len(), 2);
+        dismiss(&home, "sc-a", Some("stack"), "one").unwrap();
         assert_eq!(pending(&home, "sc-a").unwrap().len(), 1);
         fs::remove_dir_all(home).unwrap();
     }
@@ -613,12 +695,55 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn source(name: Option<&str>) -> Source {
+        Source { name: name.map(str::to_string), git_dir: "/r/.git".into() }
+    }
+
     #[test]
     fn instructions_explain_push_only_with_a_host_repo() {
-        let with = instructions(true, &["registry.npmjs.org".into(), "github.com".into()], false);
-        assert!(with.contains("git push origin <branch>") && with.contains("registry.npmjs.org, github.com"));
-        assert!(!instructions(false, &[], false).contains("git push"));
-        assert!(instructions(true, &[], true).contains("Never read, print or copy that login"));
+        let one = [source(None)];
+        let with = instructions(&one, &["registry.npmjs.org".into(), "github.com".into()], false);
+        assert!(with.contains("git push origin <branch>`.") && with.contains("registry.npmjs.org, github.com"));
+        assert!(!instructions(&[], &[], false).contains("git push"));
+        assert!(instructions(&one, &[], true).contains("Never read, print or copy that login"));
+        let several = instructions(&[source(Some("stack")), source(Some("test"))], &[], false);
+        assert!(several.contains("one folder each: `stack`, `test`"), "{several}");
+        assert!(several.contains("git push origin <branch>` inside the repository's folder"), "{several}");
+    }
+
+    #[test]
+    fn the_repo_is_picked_by_name_or_is_the_only_one() {
+        assert!(pick(&[], None).is_err());
+        assert_eq!(pick(&[source(None)], None).unwrap(), source(None));
+        assert!(pick(&[source(None)], Some("x")).is_err());
+        let several = [source(Some("stack")), source(Some("test"))];
+        assert!(pick(&several, None).unwrap_err().to_string().contains("stack, test"));
+        assert_eq!(pick(&several, Some("test")).unwrap(), source(Some("test")));
+        assert!(pick(&several, Some("other")).is_err());
+    }
+
+    #[test]
+    fn the_gate_finds_the_repo_a_request_names() {
+        let home = home("gate");
+        let gate = |sources: &[Source]| Gate {
+            home: home.clone(),
+            box_name: "sc-a".into(),
+            repos: sources.iter().map(|source| (source.clone(), Vec::new())).collect(),
+            log: Log::discard(),
+        };
+        // The default mode queues; nothing is fetched.
+        let several = gate(&[source(Some("stack")), source(Some("test"))]);
+        assert!(matches!(several.request("test:fix"), Answer::Queued(_)));
+        assert!(matches!(several.request("origin:fix"), Answer::Refused(text) if text.contains("stack, test")));
+        assert!(matches!(several.request("test:bad name"), Answer::Refused(_)));
+        let one = gate(&[source(None)]);
+        assert!(matches!(one.request("origin:main-fix"), Answer::Queued(_)));
+        assert!(matches!(one.request("stack:x"), Answer::Refused(_)));
+        assert!(matches!(gate(&[]).request("origin:x"), Answer::Refused(text) if text.contains("not a Git repository")));
+        let waiting: Vec<String> =
+            pending(&home, "sc-a").unwrap().into_iter().map(|r| label(r.repo.as_deref(), &r.branch)).collect();
+        assert_eq!(waiting, ["test: fix", "main-fix"]);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -5,6 +5,10 @@
 //! box's commits out with `git fetch`, running Git's server side inside the
 //! box. Nothing the agent puts into its own `.git` (hooks, config keys) can
 //! therefore run on the Mac. Verified in spike item 7.
+//!
+//! A box's folder is either one repo, or a plain folder that holds repos one
+//! level down (owner decision 2026-12-06). Then each of them is mounted and
+//! cloned to a folder of the same name, and fetch and push work per repo.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,12 +18,97 @@ use anyhow::{bail, Context, Result};
 
 use super::lifecycle::App;
 use super::state;
-use crate::runtime::BoxState;
+use crate::runtime::{BoxState, ExecOutput};
 
 /// Where the host's `.git` directory is mounted in the box, read-only.
 pub const SOURCE_MOUNT: &str = "/source.git";
-/// Push URL of `origin` in the box: Git's remote helper `git-remote-sandcastle`.
-const PUSH_URL: &str = "sandcastle::origin";
+/// What the push helper sends for the box's only repo.
+pub const ONE_REPO: &str = "origin";
+
+/// A host repo the box clones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// `None`: the box's folder is this repo. `Some`: a repo directly inside
+    /// the box's folder, by its folder name.
+    pub name: Option<String>,
+    /// Its `.git` directory on the host.
+    pub git_dir: PathBuf,
+}
+
+impl Source {
+    /// The repo's root on the host.
+    pub fn host_repo(&self) -> &Path {
+        self.git_dir.parent().expect("a .git directory has a parent")
+    }
+
+    /// Where its `.git` is mounted in the box.
+    pub fn mount(&self) -> String {
+        match &self.name {
+            None => SOURCE_MOUNT.to_string(),
+            // At the top like the single mount: a mount point on the read-only
+            // root is proven there, a nested one is not.
+            Some(name) => format!("/source-{name}.git"),
+        }
+    }
+
+    /// The box's clone, given the agent's working directory.
+    pub fn clone_dir(&self, repo_dir: &str) -> String {
+        match &self.name {
+            None => repo_dir.to_string(),
+            Some(name) => format!("{repo_dir}/{name}"),
+        }
+    }
+
+    /// Push URL of `origin` in the clone: Git's remote helper
+    /// `git-remote-sandcastle` gets the part after `::` and sends it with the
+    /// branch, so the Mac knows which repo the push is for.
+    fn push_url(&self) -> String {
+        format!("sandcastle::{}", self.name.as_deref().unwrap_or(ONE_REPO))
+    }
+}
+
+/// A repo folder name sandcastle mounts: it ends up in paths, mount options
+/// and the push request.
+pub fn valid_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.starts_with(['.', '-'])
+}
+
+/// The repos a box clones from its folder `root`: the folder itself if it is
+/// a repo, else every repo directly inside it. The second list says which
+/// repos were left out and why; they do not stop the box.
+pub fn sources(root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
+    if state::is_repo(root) {
+        return Ok((vec![Source { name: None, git_dir: source_dir(root)? }], Vec::new()));
+    }
+    let mut entries: Vec<_> = fs::read_dir(root)
+        .with_context(|| format!("could not read {}", root.display()))?
+        .filter_map(|entry| entry.ok())
+        // Not followed: a link could point anywhere on the Mac.
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    entries.sort();
+    let (mut found, mut skipped) = (Vec::new(), Vec::new());
+    for name in entries {
+        let path = root.join(&name);
+        if !state::is_repo(&path) {
+            continue;
+        }
+        if !valid_repo_name(&name) {
+            skipped.push(format!("{name}: left out, use only letters, digits, '.', '_' and '-' in its folder name"));
+            continue;
+        }
+        match source_dir(&path) {
+            Ok(git_dir) => found.push(Source { name: Some(name), git_dir }),
+            Err(error) => skipped.push(format!("{name}: left out: {error:#}")),
+        }
+    }
+    Ok((found, skipped))
+}
 /// Remote-tracking namespace for the box's branches in the host repo.
 pub const REMOTE: &str = "sandcastle";
 
@@ -67,19 +156,19 @@ fn url_has_credentials(value: &str) -> bool {
     rest.split('/').next().is_some_and(|authority| authority.contains('@'))
 }
 
-/// Make sure the box has its clone, and bring it up to date with the host.
-/// Runs inside the box before the agent starts. Without a host repo
-/// (`has_source` false) the box gets an empty folder to start in; the agent
+/// Make sure the box has its clones, and bring them up to date with the
+/// host. Runs inside the box before the agent starts. Without a host repo
+/// (`sources` empty) the box gets an empty folder to start in; the agent
 /// can create or clone a repository there.
-pub fn seed(cx: &App, box_name: &str, has_source: bool) -> Result<()> {
+pub fn seed(cx: &App, box_name: &str, sources: &[Source]) -> Result<()> {
     let repo_dir = cx.box_agent(box_name)?.repo_dir();
-    let run = |args: &[&str]| -> Result<bool> {
+    let exec = |args: &[&str]| -> Result<ExecOutput> {
         let command: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        Ok(cx.runtime.exec(box_name, &command, None)?.success)
+        cx.runtime.exec(box_name, &command, None)
     };
+    let run = |args: &[&str]| -> Result<bool> { Ok(exec(args)?.success) };
     let must = |args: &[&str], what: &str| -> Result<()> {
-        let command: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        let output = cx.runtime.exec(box_name, &command, None)?;
+        let output = exec(args)?;
         if !output.success {
             bail!("{what} failed in the box: {}", output.stderr.trim());
         }
@@ -90,31 +179,45 @@ pub fn seed(cx: &App, box_name: &str, has_source: bool) -> Result<()> {
         must(&["git", "config", "--global", "user.name", "sandcastle agent"], "git config user.name")?;
         must(&["git", "config", "--global", "user.email", "agent@sandcastle.invalid"], "git config user.email")?;
     }
-    if !has_source {
-        return must(&["mkdir", "-p", &repo_dir], "creating the workspace folder");
+    let several = sources.iter().any(|source| source.name.is_some());
+    if sources.is_empty() || several {
+        must(&["mkdir", "-p", &repo_dir], "creating the workspace folder")?;
     }
 
-    // The mount shows up as owned by root; Git refuses it without this (spike item 7).
-    // `--replace-all` keeps the setting single across restarts.
-    must(
-        &["git", "config", "--global", "--replace-all", "safe.directory", SOURCE_MOUNT],
-        "git config safe.directory",
-    )?;
+    // The mounts show up as owned by root; Git refuses them without this
+    // (spike item 7). Cleared first, so the list matches this start's mounts.
+    run(&["git", "config", "--global", "--unset-all", "safe.directory"])?;
+    for source in sources {
+        must(&["git", "config", "--global", "--add", "safe.directory", &source.mount()], "git config safe.directory")?;
+    }
 
-    if run(&["test", "-d", &format!("{repo_dir}/.git")])? {
-        // New host commits become visible as origin/*; the agent's branches are left alone.
-        if !run(&["git", "-C", &repo_dir, "fetch", "--quiet", "origin"])? {
-            eprintln!("Note: the box could not fetch new host commits; its clone is unchanged.");
+    for source in sources {
+        let dir = source.clone_dir(&repo_dir);
+        let label = source.name.as_deref().map(|name| format!(" {name}")).unwrap_or_default();
+        if run(&["test", "-d", &format!("{dir}/.git")])? {
+            // New host commits become visible as origin/*; the agent's branches are left alone.
+            if !run(&["git", "-C", &dir, "fetch", "--quiet", "origin"])? {
+                eprintln!("Note: the box could not fetch new host commits{label}; its clone is unchanged.");
+            }
+        } else {
+            println!("First start for this repo{label}: cloning it into the box.");
+            let output = exec(&["git", "clone", "--quiet", &source.mount(), &dir])?;
+            if !output.success {
+                if !several {
+                    bail!("git clone failed in the box: {}", output.stderr.trim());
+                }
+                // One repo that cannot be cloned (say, the agent made a folder
+                // of that name) must not keep the others out.
+                eprintln!("Note: could not clone{label} into the box: {}", output.stderr.trim());
+                continue;
+            }
         }
-    } else {
-        println!("First start for this repo: cloning it into the box.");
-        must(&["git", "clone", "--quiet", SOURCE_MOUNT, &repo_dir], "git clone")?;
-    }
-    // `git push origin <branch>` goes to sandcastle's helper, which asks the
-    // owner's Mac to publish the branch (see `core::push`). Convenience, not
-    // a control: the agent can change its own Git config, and gains nothing.
-    if !run(&["git", "-C", &repo_dir, "config", "remote.origin.pushurl", PUSH_URL])? {
-        eprintln!("Note: could not set up `git push` in the box; `sandcastle fetch` still works.");
+        // `git push origin <branch>` goes to sandcastle's helper, which asks the
+        // owner's Mac to publish the branch (see `core::push`). Convenience, not
+        // a control: the agent can change its own Git config, and gains nothing.
+        if !run(&["git", "-C", &dir, "config", "remote.origin.pushurl", &source.push_url()])? {
+            eprintln!("Note: could not set up `git push`{label} in the box; `sandcastle fetch` still works.");
+        }
     }
     Ok(())
 }
@@ -127,7 +230,7 @@ pub fn fetch(cx: &App, path: &Path) -> Result<()> {
         println!("The box has no branches yet.");
         return Ok(());
     }
-    println!("Branches from the box, now in this repo:");
+    println!("Branches from the box, now in the host repo (by name, when there are several):");
     for line in &listing {
         println!("  {line}");
     }
@@ -137,12 +240,12 @@ pub fn fetch(cx: &App, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The command line that runs Git's server side in the box, for the `ext`
-/// transport. Plain data, so code without access to the runtime (the relay's
-/// push handler) can fetch too.
-pub fn upload_pack_command(cx: &App, box_name: &str) -> Vec<String> {
+/// The command line that runs Git's server side in the box for `source`,
+/// for the `ext` transport. Plain data, so code without access to the
+/// runtime (the relay's push handler) can fetch too.
+pub fn upload_pack_command(cx: &App, box_name: &str, source: &Source) -> Vec<String> {
     let repo_dir = cx.box_agent(box_name).unwrap_or(cx.default_agent()).repo_dir();
-    cx.runtime.exec_argv(box_name, &["git", "upload-pack", &repo_dir])
+    cx.runtime.exec_argv(box_name, &["git", "upload-pack", &source.clone_dir(&repo_dir)])
 }
 
 /// Fetch every branch of the box into `refs/remotes/sandcastle/*` of `repo`.
@@ -169,14 +272,17 @@ pub fn fetch_with(repo: &Path, server: &[String]) -> Result<()> {
 }
 
 /// The fetch itself. Returns one line per branch of the box:
-/// `sandcastle/<branch>  <commit>  <subject>`.
+/// `sandcastle/<branch>  <commit>  <subject>`, after `<repo>: ` when the
+/// box holds several repos. A path inside one of them finds the box too.
 pub fn fetch_refs(cx: &App, path: &Path) -> Result<Vec<String>> {
-    let repo = state::box_root(path)?;
-    let name = state::box_name(&repo);
-    if !state::is_repo(&repo) {
+    let (root, _) = state::find_box(cx.home, path)?;
+    let name = state::box_name(&root);
+    let (sources, _) = sources(&root)?;
+    if sources.is_empty() {
         bail!(
-            "{} is not a Git repository, so there is nowhere to fetch into.              Run `git init` there first, then fetch again",
-            repo.display()
+            "{} is not a Git repository and holds none, so there is nowhere to fetch into. \
+             Run `git init` there first, then fetch again",
+            root.display()
         );
     }
     if cx.runtime.inspect(&name)?.state != BoxState::Running {
@@ -185,20 +291,29 @@ pub fn fetch_refs(cx: &App, path: &Path) -> Result<Vec<String>> {
     }
 
     let repo_dir = cx.box_agent(&name)?.repo_dir();
-    let has_repo = cx.runtime.exec(&name, &["test".into(), "-d".into(), format!("{repo_dir}/.git")], None)?.success;
-    if !has_repo {
-        bail!("the agent has no Git repository in {repo_dir} yet, so there is nothing to fetch");
+    let mut lines = Vec::new();
+    for source in &sources {
+        let dir = source.clone_dir(&repo_dir);
+        let has_repo = cx.runtime.exec(&name, &["test".into(), "-d".into(), format!("{dir}/.git")], None)?.success;
+        let prefix = source.name.as_deref().map(|name| format!("{name}: ")).unwrap_or_default();
+        if !has_repo {
+            if source.name.is_none() {
+                bail!("the agent has no Git repository in {dir} yet, so there is nothing to fetch");
+            }
+            lines.push(format!("{prefix}no clone in the box yet (it is made when the box starts)"));
+            continue;
+        }
+        let repo = source.host_repo();
+        fetch_with(repo, &upload_pack_command(cx, &name, source))?;
+        let branches = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["for-each-ref", "--format=%(refname:short)  %(objectname:short)  %(subject)"])
+            .arg(format!("refs/remotes/{REMOTE}/"))
+            .output()?;
+        lines.extend(String::from_utf8_lossy(&branches.stdout).lines().map(|line| format!("{prefix}{line}")));
     }
-
-    fetch_with(&repo, &upload_pack_command(cx, &name))?;
-
-    let branches = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["for-each-ref", "--format=%(refname:short)  %(objectname:short)  %(subject)"])
-        .arg(format!("refs/remotes/{REMOTE}/"))
-        .output()?;
-    Ok(String::from_utf8_lossy(&branches.stdout).lines().map(str::to_string).collect())
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -228,6 +343,51 @@ mod tests {
         assert!(config_leak("[remote \"origin\"]\n\turl = https://x:y@github.com/o/r.git\n").is_some());
         assert!(config_leak("[remote \"origin\"]\n\tpushurl = https://tok@github.com/o/r.git\n").is_some());
         assert!(config_leak("[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic abc\n").is_some());
+    }
+
+    #[test]
+    fn a_folder_of_repos_gives_one_source_each() {
+        let base = std::env::temp_dir().join(format!("sandcastle-sources-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for repo in ["b-repo/.git", "a.repo/.git", ".hidden/.git", "has space/.git", "leaky/.git", "plain", "deep/x/.git"] {
+            fs::create_dir_all(base.join(repo)).unwrap();
+        }
+        fs::write(base.join("leaky/.git/config"), "[remote \"o\"]\n\turl = https://a:b@h/r\n").unwrap();
+        fs::create_dir_all(base.join("tree")).unwrap();
+        fs::write(base.join("tree/.git"), "gitdir: /elsewhere\n").unwrap();
+        std::os::unix::fs::symlink(base.join("b-repo"), base.join("link")).unwrap();
+
+        let (found, skipped) = sources(&base).unwrap();
+        let names: Vec<_> = found.iter().map(|source| source.name.clone().unwrap()).collect();
+        assert_eq!(names, ["a.repo", "b-repo"]);
+        assert_eq!(found[0].mount(), "/source-a.repo.git");
+        assert_eq!(found[0].clone_dir("/workspace/repo"), "/workspace/repo/a.repo");
+        assert_eq!(found[0].push_url(), "sandcastle::a.repo");
+        assert_eq!(found[0].host_repo(), base.join("a.repo"));
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped[0].starts_with("has space: "), "{skipped:?}");
+        assert!(skipped[1].starts_with("leaky: "), "{skipped:?}");
+        assert!(skipped[2].starts_with("tree: "), "{skipped:?}");
+
+        // A repo is its own only source, whatever it holds.
+        fs::create_dir_all(base.join(".git")).unwrap();
+        let (found, skipped) = sources(&base).unwrap();
+        assert_eq!(found, [Source { name: None, git_dir: base.join(".git") }]);
+        assert_eq!(found[0].mount(), SOURCE_MOUNT);
+        assert_eq!(found[0].clone_dir("/workspace/repo"), "/workspace/repo");
+        assert_eq!(found[0].push_url(), "sandcastle::origin");
+        assert!(skipped.is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn repo_names_are_plain() {
+        for good in ["seashells-stack", "a.b_c", "x1"] {
+            assert!(valid_repo_name(good), "{good}");
+        }
+        for bad in ["", ".git", "-x", "a b", "a,b", "a:b", "ü", &"x".repeat(101)] {
+            assert!(!valid_repo_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

@@ -258,6 +258,8 @@ Be careful with `always`: once a branch is on your remote, CI that runs on pushe
 
 A box does not need a Git repository. In a folder that is not inside one, `up` starts a box with an empty workspace; nothing from the folder is in it. The agent can create a repository there or clone a public one. To get its commits out, run `git init` in the folder on your Mac, then `sandcastle fetch`.
 
+A folder that holds repositories one level down, for example `code/lowtide` with `seashells-stack` and `seashells-test` in it, gets all of them in one box: the agent sees `seashells-stack/` and `seashells-test/`, each its own clone. `sandcastle fetch` brings the commits into each of them. Push requests name the repository (`seashells-test: fix-login`); publish with `sandcastle push fix-login --repo seashells-test`, or run `sandcastle push fix-login` inside that repository. Deeper repositories, hidden folders and links are not included.
+
 While a box runs, hosts it tried to reach but was refused are printed once in the `up` terminal. The full relay log is `~/Library/Application Support/sandcastle/boxes/<box>/relay.log`.
 
 `up --no-firewall` starts without root and without firewall rules. The box can then reach other services on your Mac; use it for testing only.
@@ -271,7 +273,9 @@ e2e/run.sh              # no root, no prompts
 e2e/run.sh --firewall   # also checks the pf rules; asks for sudo once
 ```
 
-It builds the binary, starts a box for a throwaway repo and checks from outside what the design promises: the UI login and its Host and Origin checks, the hardened box, the clone without untracked files, the egress allowlist, the key swap in the LLM relay, `fetch`, and that stop and `reset` leave nothing behind. It runs with its own home folder, a local fake gateway and a key from an environment variable, so your config, boxes and vault are not touched. It needs the box image (`sandcastle init`) and internet access for the npm check. Run it after every update of `container` or OpenCode.
+It builds the checkout with `cargo`. Without Rust it checks the CLI of the installed app (`/Applications/sandcastle.app`), or any binary given as `SANDCASTLE_BIN=/path/to/sandcastle e2e/run.sh`; the script still needs this checkout for its fake gateway.
+
+It builds the binary, starts a box for a throwaway repo and checks from outside what the design promises: the UI login and its Host and Origin checks, the hardened box, the clone without untracked files, the egress allowlist, the key swap in the LLM relay, `fetch` and push, a plain folder and a folder of repositories, and that stop and `reset` leave nothing behind. It runs with its own home folder, a local fake gateway and a key from an environment variable, so your config, boxes and vault are not touched. It needs the box image (`sandcastle init`) and internet access for the npm check. Run it after every update of `container` or OpenCode.
 
 ## Running the spike
 

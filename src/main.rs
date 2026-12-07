@@ -71,7 +71,8 @@ enum Command {
     },
     /// List boxes
     Ls,
-    /// Bring the box's commits into this repo as sandcastle/<branch>
+    /// Bring the box's commits into this repo as sandcastle/<branch> (into
+    /// each repo, for a box with several)
     Fetch {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -87,6 +88,11 @@ enum Command {
         /// Drop the agent's request for this branch without publishing
         #[arg(long, requires = "branch")]
         deny: bool,
+        /// Which repo, for a box whose folder holds several (its folder name).
+        /// Not needed inside that repo, or when only one has a request for
+        /// the branch
+        #[arg(long, requires = "branch")]
+        repo: Option<String>,
         /// A directory inside the repo
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -147,7 +153,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Down { path } => lifecycle::down(&cx, &path),
         Command::Ls => lifecycle::list(&cx),
         Command::Fetch { path } => sandcastle::core::git::fetch(&cx, &path),
-        Command::Push { branch, review, deny, path } => push(&cx, &path, branch.as_deref(), review, deny),
+        Command::Push { branch, review, deny, repo, path } => {
+            push(&cx, &path, branch.as_deref(), repo.as_deref(), review, deny)
+        }
         Command::PushMode { mode, path } => push_mode(&cx, &path, mode.as_deref()),
         Command::Hosts { action, hosts, path } => box_hosts(&cx, &path, action.as_deref(), &hosts),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
@@ -171,8 +179,9 @@ fn print_summary(summary: &push::Summary) {
 }
 
 /// `sandcastle push`: the owner's side of `git push` in the box.
-fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, review: bool, deny: bool) -> Result<()> {
-    let name = state::box_name(&state::box_root(path)?);
+fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, repo: Option<&str>, review: bool, deny: bool) -> Result<()> {
+    let (root, inside) = state::find_box(cx.home, path)?;
+    let name = state::box_name(&root);
     let Some(branch) = branch else {
         let requests = push::pending(cx.home, &name)?;
         println!("Push mode of this box: {}", push::mode(cx.home, &name)?.name());
@@ -183,23 +192,41 @@ fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, review: bool, de
         println!("The agent asks to publish:");
         for request in requests {
             let reason = request.reason.map(|reason| format!("  ({reason})")).unwrap_or_default();
-            println!("  {}{reason}", request.branch);
+            println!("  {}{reason}", push::label(request.repo.as_deref(), &request.branch));
         }
         println!("Look first:  sandcastle push <branch> --review");
         println!("Publish:     sandcastle push <branch>");
         println!("Drop:        sandcastle push <branch> --deny");
+        println!("For a branch shown as \"<repo>: <branch>\", add --repo <repo> when several repos ask for it.");
         return Ok(());
     };
+    // The repo: named, the one this command runs in, or the only one whose
+    // request is for this branch.
+    let requested = || -> Result<Option<String>> {
+        let mut repos = push::pending(cx.home, &name)?.into_iter().filter(|r| r.branch == branch).map(|r| r.repo);
+        Ok(match (repos.next(), repos.next()) {
+            (Some(repo), None) => repo,
+            _ => None,
+        })
+    };
+    let repo = match repo.map(str::to_string).or(inside) {
+        Some(repo) => Some(repo),
+        None => requested()?,
+    };
+    let repo = repo.as_deref();
     if deny {
-        push::dismiss(cx.home, &name, branch)?;
-        println!("Dropped the request for {branch}. Nothing was published.");
+        if !push::pending(cx.home, &name)?.iter().any(|r| r.repo.as_deref() == repo && r.branch == branch) {
+            bail!("the agent has no request for {}; `sandcastle push` lists them", push::label(repo, branch));
+        }
+        push::dismiss(cx.home, &name, repo, branch)?;
+        println!("Dropped the request for {}. Nothing was published.", push::label(repo, branch));
         return Ok(());
     }
     if review {
-        print_summary(&push::review(cx, path, branch)?);
+        print_summary(&push::review(cx, &root, repo, branch)?);
         return Ok(());
     }
-    let published = push::approve(cx, path, branch)?;
+    let published = push::approve(cx, &root, repo, branch)?;
     println!("Published {branch} as {} on {}.", published.branch, published.remote);
     if !published.output.is_empty() {
         println!("{}", published.output);
@@ -208,7 +235,7 @@ fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, review: bool, de
 }
 
 fn push_mode(cx: &App, path: &std::path::Path, mode: Option<&str>) -> Result<()> {
-    let name = state::box_name(&state::box_root(path)?);
+    let name = state::box_name(&state::find_box(cx.home, path)?.0);
     let Some(mode) = mode else {
         println!("{}", push::mode(cx.home, &name)?.name());
         return Ok(());

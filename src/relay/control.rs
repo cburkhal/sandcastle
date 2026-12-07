@@ -1,10 +1,10 @@
 //! Requests from the box to sandcastle itself. One exists: "publish this
-//! branch" (`POST /push`, the branch name as the body), sent by the Git
+//! branch" (`POST /push`, `<repo>:<branch>` as the body), sent by the Git
 //! helper in the box when the agent runs `git push`.
 //!
-//! The relay only receives the request and hands the name on; what happens
-//! then is decided on the host (`core::push`). Nothing from the box but
-//! that one short name gets through.
+//! The relay only receives the request and hands it on; what happens then
+//! is decided on the host (`core::push`). Nothing from the box but that one
+//! short line gets through.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use super::http::{text, Body};
 use super::log::Log;
 
-/// Longest request body that is read; a branch name is far shorter.
+/// Longest request body that is read; a repo and branch name are far shorter.
 const MAX_BODY: usize = 512;
 
 pub struct Control {
