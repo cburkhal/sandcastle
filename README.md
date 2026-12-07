@@ -11,7 +11,7 @@ Status: v0.1. The design is verified by a shell spike and an end-to-end check. T
 - Bitwarden CLI `bw` (tested with 2026.10.1).
 - Homebrew, for `bw`, Rust and the spike's proxy.
 - Rust, to build sandcastle (`brew install rust`; tested with 1.99.1).
-- Admin rights: the firewall (pf) rules that keep the box away from other services on the Mac need `sudo`, once in `init` and once per `up`. With Touch ID for `sudo` (below) that is a fingerprint, not a typed password.
+- Admin rights: the firewall (pf) rules that keep the box away from other services on the Mac need root. Either turn on the firewall service once in the app's settings (then nothing asks), or `sudo` asks once in `init` and once per `up`. With Touch ID for `sudo` (below) that is a fingerprint, not a typed password.
 
 ## Install Apple `container`
 
@@ -79,6 +79,8 @@ How often you type it:
 - Once per terminal: `export BW_SESSION="$(bw unlock --raw)"`. Everything started from that terminal can then read the vault without asking. Convenient, but that includes any other program you run there.
 - Never: possible only by storing the master password itself (Keychain plus `bw unlock --passwordenv`). Not recommended and not used here: it puts the key to the whole vault on disk, which the design avoids.
 
+What sandcastle does instead (v0.4.2): it keeps the LLM keys it read, not the master password, in the macOS Keychain (service "sandcastle key cache", one item per reference). The next `up` or unlock takes them from there and needs neither `bw` nor the master password. Bitwarden stays the source: a key is read from the vault when the Keychain has none, and a key the gateway refuses (401 or 403) is removed from the Keychain, so the next start reads the current one. `sandcastle forget-keys`, or Forget stored keys in the app's settings, removes them all. The Keychain lets the program that stored a key read it silently; the other one (the CLI reading what the app stored, or the reverse) gets macOS's "allow access" question once. `SANDCASTLE_NO_KEYCHAIN=1` turns the cache off for one command.
+
 ## Put the LiteLLM key into Bitwarden
 
 1. In LiteLLM, create a virtual key for sandcastle with all three limits, so a leaked key stays cheap:
@@ -144,10 +146,10 @@ Then, in any Git repository (use the full path to the binary, or put it on your 
 sandcastle up
 ```
 
-`up` asks for two passwords at the start and says which is which:
+`up` asks for up to two passwords at the start and says which is which:
 
-- your **macOS login password** or Touch ID (sudo), to load the firewall rules for the box,
-- your **Bitwarden master password**, to read the key.
+- your **macOS login password** or Touch ID (sudo), to load the firewall rules for the box. Not when the firewall service is on (the app's settings, once),
+- your **Bitwarden master password**, to read the key. Not when the key is already in the macOS Keychain from an earlier start.
 
 After that nothing prompts. It checks the gateway and the key, starts the box and the relay, and opens the browser on a one-time login link. OpenCode offers only the models your gateway lists; its built-in providers are switched off. Ctrl-C stops the box and removes the firewall rules.
 
@@ -157,6 +159,7 @@ sandcastle ls                         # boxes, status, address
 sandcastle down                       # stop the box from another terminal; volumes are kept
 sandcastle reset                      # delete the box with its network and volumes
 sandcastle doctor                     # check config, image and the pf anchor line
+sandcastle forget-keys                # remove the keys kept in the macOS Keychain
 ```
 
 ### The app (early)
@@ -172,8 +175,9 @@ packaging/bundle.sh                       # build sandcastle.app with the CLI in
 - Settings (the gear button): the vendors (each a gateway URL and a key reference; add, edit, remove), the hosts boxes may reach, and CPU and memory per box. Saving changes only those values in `~/.config/sandcastle/config.toml`; comments and other lines stay. The key must be a reference such as `bitwarden://<item>/password`, never the key itself. A newly added host is flagged before you save: every box can send data to it. Changes apply to boxes started after saving; a new or changed vendor at the next unlock, or after Retry.
 - Each box has its own vendor and its own extra hosts, in its detail pane. A new box asks for its vendor when there are several. The vendor can be changed while the box is stopped; extra hosts add to the list in Settings, only for that box, from its next start.
 - Unlocking reads every vendor's key. If one fails, the window lists it with the reason: Continue works without it (boxes that use it cannot start), Retry reads the vendors and keys again after you fix the reference. Retry asks for the master password again.
-- Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal. The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain).
-- `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
+- Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal, and only when a key is not in the macOS Keychain yet (see "Login, unlock and the master password"). The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain). A key the gateway refuses when a box starts is removed from the Keychain and the vendor shows up with Retry, which reads it from the vault.
+- Firewall service (Settings, Unlocking, Turn on): registers sandcastle's firewall part with macOS, which asks you to allow it in System Settings, General, Login Items & Extensions. macOS then runs it as root (`Contents/MacOS/sandcastle firewall-service`, log in `/var/log/sandcastle-firewall.log`), and unlocking and `up` need no admin prompt. Only admin users of the Mac can talk to it, and it takes only a box's addresses and ports, never firewall rules: it writes the rules itself, the same ones as before, so it can confine a box and nothing else. It also adds a missing line to `/etc/pf.conf` and links `/usr/local/bin/sandcastle`. Turn off removes it. Needs a signed release of the app.
+- Without the service, `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
 - The first unlock also links `/usr/local/bin/sandcastle` to the command-line tool inside the app, under the same prompt, so `sandcastle` works in Terminal after a `.dmg` install. It leaves a `sandcastle` from somewhere else (such as the Homebrew formula) alone, and fixes the link when the app has moved.
 - The chat opens in your default browser, as with the CLI.
 - `packaging/bundle.sh` needs the Tauri bundler: `cargo install tauri-cli --version "^2" --locked` (the release workflow downloads the prebuilt binary instead). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set (see `packaging/RELEASE.md`); otherwise open it with right-click > Open.

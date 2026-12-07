@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  sandcastle's firewall service (src/firewall.rs, serve_service). The app
+  registers it with SMAppService; macOS runs it as root once the owner allows
+  it in System Settings > General > Login Items & Extensions. It takes a box's
+  addresses over a socket only admin users can open, and writes the pf rules
+  itself.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.cburkhal.sandcastle.firewall</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/sandcastle</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>sandcastle</string>
+		<string>firewall-service</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>io.github.cburkhal.sandcastle</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<!-- A session's helper must finish its cleanup (or fail closed) even when the service stops. -->
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/var/log/sandcastle-firewall.log</string>
+</dict>
+</plist>

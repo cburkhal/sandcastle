@@ -1,5 +1,10 @@
 {
   "bundle": {
-    "externalBin": ["binaries/sandcastle"]
+    "externalBin": ["binaries/sandcastle"],
+    "macOS": {
+      "files": {
+        "Library/LaunchDaemons/io.github.cburkhal.sandcastle.firewall.plist": "launchd/io.github.cburkhal.sandcastle.firewall.plist"
+      }
+    }
   }
 }

@@ -4,8 +4,14 @@
 //! such as `bitwarden://<item>/password`, never values. Every reference is
 //! resolved once, in the secrets phase at the start of `up`; the values then
 //! live in memory only.
+//!
+//! Values read from the store can be kept in a [`KeyCache`] (the macOS
+//! Keychain), so a later session needs neither the master password nor the
+//! store's tool. The store stays the source: a value is read from it when the
+//! cache has none, or when the cached one was refused (2026-12-07, v0.4.2).
 
 pub mod bitwarden;
+pub mod keychain;
 
 use anyhow::{anyhow, bail, Result};
 
@@ -41,16 +47,73 @@ pub trait SecretStore: Send + Sync {
     }
 }
 
+/// A copy of values read from the [`SecretStore`], keyed by their reference
+/// (`bitwarden://<item>/password`). Only store references are kept, never
+/// `env://` ones. Failures to read or write are treated as "not cached": the
+/// store is always there to fall back to.
+pub trait KeyCache: Send + Sync {
+    /// The value, if cached. May ask macOS to allow access.
+    fn get(&self, reference: &str) -> Option<Secret>;
+    /// Whether a value is cached. Reads no value, so it never asks.
+    fn has(&self, reference: &str) -> bool;
+    fn put(&self, reference: &str, value: &Secret);
+    fn forget(&self, reference: &str);
+    /// Remove every cached value; returns how many there were.
+    fn forget_all(&self) -> Result<usize>;
+}
+
+/// No cache: every session reads from the store.
+pub struct NoCache;
+
+impl KeyCache for NoCache {
+    fn get(&self, _: &str) -> Option<Secret> {
+        None
+    }
+    fn has(&self, _: &str) -> bool {
+        false
+    }
+    fn put(&self, _: &str, _: &Secret) {}
+    fn forget(&self, _: &str) {}
+    fn forget_all(&self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+/// The cache of this platform: the login Keychain on macOS, none elsewhere.
+pub fn key_cache() -> Box<dyn KeyCache> {
+    keychain::cache()
+}
+
 /// Resolves the values in the config file. Unlocks the store only if a value
-/// actually refers to it, so a config without references never prompts.
+/// actually refers to it and is not cached, so a config without references,
+/// or with all of them cached, never prompts.
 pub struct Resolver<'a> {
     store: &'a mut dyn SecretStore,
+    cache: &'a dyn KeyCache,
     unlocked: bool,
+    /// References answered from the cache since the last [`Resolver::take_cached`].
+    cached: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a mut dyn SecretStore) -> Self {
-        Resolver { store, unlocked: false }
+        Resolver { store, cache: &NoCache, unlocked: false, cached: Vec::new() }
+    }
+
+    pub fn with_cache(store: &'a mut dyn SecretStore, cache: &'a dyn KeyCache) -> Self {
+        Resolver { store, cache, unlocked: false, cached: Vec::new() }
+    }
+
+    /// Whether resolving `values` needs the store: one of them refers to it
+    /// and is not cached. Reads no value.
+    pub fn needs_store(store: &dyn SecretStore, cache: &dyn KeyCache, values: &[&str]) -> bool {
+        let prefix = format!("{}://", store.scheme());
+        values.iter().any(|value| value.starts_with(&prefix) && !cache.has(value))
+    }
+
+    /// The references answered from the cache since the last call.
+    pub fn take_cached(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.cached)
     }
 
     /// Unlock the store now, so a wrong master password fails here and not
@@ -93,17 +156,50 @@ impl<'a> Resolver<'a> {
         let Some(path) = value.strip_prefix(&prefix) else {
             return Ok(None);
         };
+        if let Some(secret) = self.cache.get(value) {
+            self.cached.push(value.to_string());
+            return Ok(Some(secret));
+        }
         if !self.unlocked {
             self.store.unlock(&format!("read {what}"))?;
             self.unlocked = true;
         }
-        self.store.resolve(path).map(Some).map_err(|error| error.context(format!("could not read {what}")))
+        let secret = self.store.resolve(path).map_err(|error| error.context(format!("could not read {what}")))?;
+        self.cache.put(value, &secret);
+        Ok(Some(secret))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// A cache in memory, for tests.
+    #[derive(Default)]
+    pub(crate) struct MemoryCache(pub Mutex<BTreeMap<String, String>>);
+
+    impl KeyCache for MemoryCache {
+        fn get(&self, reference: &str) -> Option<Secret> {
+            self.0.lock().unwrap().get(reference).map(|value| Secret::new(value.clone()))
+        }
+        fn has(&self, reference: &str) -> bool {
+            self.0.lock().unwrap().contains_key(reference)
+        }
+        fn put(&self, reference: &str, value: &Secret) {
+            self.0.lock().unwrap().insert(reference.to_string(), value.expose().to_string());
+        }
+        fn forget(&self, reference: &str) {
+            self.0.lock().unwrap().remove(reference);
+        }
+        fn forget_all(&self) -> Result<usize> {
+            let mut map = self.0.lock().unwrap();
+            let count = map.len();
+            map.clear();
+            Ok(count)
+        }
+    }
 
     struct FakeStore {
         unlocks: u32,
@@ -120,6 +216,24 @@ mod tests {
         fn resolve(&self, path: &str) -> Result<Secret> {
             Ok(Secret::new(format!("value-of-{path}")))
         }
+    }
+
+    #[test]
+    fn cached_values_need_no_unlock_and_new_ones_are_cached() {
+        let cache = MemoryCache::default();
+        cache.put("fake://a/password", &Secret::new("from-cache".into()));
+        let mut store = FakeStore { unlocks: 0 };
+        assert!(!Resolver::needs_store(&store, &cache, &["fake://a/password", "https://gw", "env://HOME"]));
+        assert!(Resolver::needs_store(&store, &cache, &["fake://a/password", "fake://b/password"]));
+        let mut resolver = Resolver::with_cache(&mut store, &cache);
+        assert_eq!(resolver.secret("fake://a/password", "a").unwrap().expose(), "from-cache");
+        assert_eq!(resolver.take_cached(), ["fake://a/password"]);
+        assert_eq!(resolver.secret("fake://b/password", "b").unwrap().expose(), "value-of-b/password");
+        assert!(resolver.take_cached().is_empty());
+        // `env://` values are never cached.
+        resolver.secret("env://HOME", "home").unwrap();
+        assert_eq!(store.unlocks, 1);
+        assert_eq!(cache.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(), ["fake://a/password", "fake://b/password"]);
     }
 
     #[test]

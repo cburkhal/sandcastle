@@ -1,12 +1,15 @@
 //! The sandcastle app: a window on top of the same library the CLI uses.
 //!
-//! The app is one session (see `sandcastle::core::session`): it asks for the
-//! Bitwarden master password and for `sudo` once, when the user unlocks it,
+//! The app is one session (see `sandcastle::core::session`): when the user
+//! unlocks it, it asks for the Bitwarden master password unless every key is
+//! in the Keychain cache, and for `sudo` unless the firewall service is on,
 //! and then starts and stops boxes without asking again. Locking or quitting
 //! stops every box, drops the secrets and removes the firewall rules.
 //!
 //! The chat itself stays in the browser. The window never loads remote
 //! content, and its only powers are the commands below.
+
+mod service;
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
@@ -330,6 +333,8 @@ struct Status {
     vendors: Vec<String>,
     /// While unlocked: vendors whose key could not be read at unlock.
     vendor_failures: Vec<VendorFailure>,
+    /// The firewall service: on, waiting for approval, off, or not in this build.
+    service: service::State,
 }
 
 #[tauri::command]
@@ -433,7 +438,35 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         notices,
         vendors,
         vendor_failures,
+        service: service::state(),
     })
+}
+
+/// Turn the firewall service on ("on": register, then System Settings asks
+/// the owner) or off ("off"), or show its place in System Settings.
+#[tauri::command]
+async fn firewall_service(action: String) -> Result<service::State, String> {
+    tauri::async_runtime::spawn_blocking(move || match action.as_str() {
+        "on" => service::turn_on(),
+        "off" => service::turn_off().map(|()| service::state()),
+        "settings" => {
+            service::open_settings();
+            Ok(service::state())
+        }
+        _ => Err("unknown action".into()),
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Remove the LLM keys kept in the macOS Keychain. The next unlock reads
+/// them from the vault, with the master password. Returns how many there were.
+#[tauri::command]
+async fn forget_keys() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(|| sandcastle::secrets::key_cache().forget_all())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(text)
 }
 
 /// Run the setup check now instead of reusing the last one.
@@ -608,7 +641,7 @@ fn cli_command() -> String {
 }
 
 /// The CLI inside the app bundle, if this app has one (not in a dev build).
-fn bundled_cli() -> Option<PathBuf> {
+pub(crate) fn bundled_cli() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|folder| folder.join("sandcastle")))
@@ -621,7 +654,8 @@ fn progress(inner: Shared<'_>) -> Progress {
     inner.progress.lock().map(|progress| progress.clone()).unwrap_or_default()
 }
 
-/// The secrets phase: `sudo` (Touch ID or a password dialog), then the vault.
+/// The secrets phase: the firewall service, or `sudo` (Touch ID or a
+/// password dialog); then the keys, from the Keychain cache or the vault.
 #[tauri::command]
 async fn unlock(inner: Shared<'_>, password: Option<String>) -> Result<(), String> {
     let mut slot = inner.session.lock().await;
@@ -647,7 +681,7 @@ async fn unlock(inner: Shared<'_>, password: Option<String>) -> Result<(), Strin
         let cli = bundled_cli();
         Session::open(&cx, &mut store, prompt, cli.as_deref(), &|step| {
             let number = match step {
-                Step::Sudo => UNLOCK_SUDO,
+                Step::Service | Step::Sudo => UNLOCK_SUDO,
                 Step::Secrets => UNLOCK_SECRETS,
             };
             inner.set_progress(number, step.text())
@@ -894,7 +928,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
-        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, review_push, approve_push, deny_push, fetch, lock])
+        .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_vendor, set_box_hosts, retry_vendors, firewall_service, forget_keys, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(move |_, event| {

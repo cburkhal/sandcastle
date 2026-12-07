@@ -116,6 +116,12 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// Remove the LLM keys kept in the macOS Keychain; the next start reads
+    /// them from the vault again
+    ForgetKeys,
+    /// The firewall service, run as root by launchd once the app turned it on
+    #[command(hide = true)]
+    FirewallService,
     /// Delete the box for a repo with its network and volumes
     Reset {
         #[arg(default_value = ".")]
@@ -134,6 +140,15 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // Root under launchd: no home folder, no runtime, nothing but pf.
+    if matches!(cli.command, Command::FirewallService) {
+        return sandcastle::firewall::serve_service();
+    }
+    if matches!(cli.command, Command::ForgetKeys) {
+        let count = sandcastle::secrets::key_cache().forget_all()?;
+        println!("Removed {count} key(s) from the macOS Keychain. The next start reads them from the vault.");
+        return Ok(());
+    }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
     // One implementation per module so far; the config names them (`kind`).
     let runtime = AppleContainer::new();
@@ -159,6 +174,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::PushMode { mode, path } => push_mode(&cx, &path, mode.as_deref()),
         Command::Hosts { action, hosts, path } => box_hosts(&cx, &path, action.as_deref(), &hosts),
         Command::Reset { path, yes } => lifecycle::reset(&cx, &path, yes),
+        Command::ForgetKeys | Command::FirewallService => unreachable!("handled above"),
     }
 }
 

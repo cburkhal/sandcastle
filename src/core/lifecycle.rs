@@ -123,6 +123,12 @@ pub fn doctor(cx: &App) -> Result<()> {
         format!("pf anchor line in {}", firewall::PF_CONF),
         format!("{} has no sandcastle anchor line; run `sandcastle init`", firewall::PF_CONF),
     );
+    // Not a problem when off: `up` then asks for sudo.
+    if std::path::Path::new(firewall::SERVICE_SOCKET).exists() {
+        println!("ok       firewall service is on: `up` needs no sudo prompt");
+    } else {
+        println!("note     firewall service is off: `up` asks for sudo. The app turns it on in its settings");
+    }
 
     if problems > 0 {
         bail!("{problems} problem(s) found");

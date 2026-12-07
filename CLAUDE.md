@@ -6,7 +6,7 @@ Context for Claude Code working in this repo. Read this file fully before making
 - Design doc (source of the decisions below): https://claude.ai/artifact/Fede71J8PTPMntET8ztjJs
 - This file is newer than the design doc where they differ (clone-and-fetch instead of a read-write repo mount, OpenCode 2.x, pf rule, order of `up`).
 - Host setup (installing Apple `container` and the Bitwarden CLI, storing the LiteLLM key): see `README.md`.
-- Status as of 2026-12-07: **v0.4.1**: a folder of repos in one box (2.5). v0.4.0: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
+- Status as of 2026-12-07: **v0.4.2** (in progress): unlocking without prompts: LLM keys cached in the macOS Keychain (2.4) and a root firewall service registered by the app (2.6). v0.4.1: a folder of repos in one box (2.5). v0.4.0: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
 
 ---
 
@@ -20,7 +20,7 @@ Owner: a single user on one Mac (Apple silicon, macOS 27). Self-hosted, personal
 
 - OpenCode runs with full autonomy (`"permission": {"*": "allow"}`). Safety comes from the box, not from permission prompts.
 - Chat in the browser via OpenCode's web UI (`opencode serve`). **Frictionless:** `sandcastle up` asks for what it needs once at the start (Bitwarden master password, `sudo`), then opens the browser already logged in. Nothing prompts after that.
-- Secrets live in Bitwarden. Never written to disk, never mounted into the VM, never committed.
+- Secrets live in Bitwarden. The LLM keys read from it are cached in the macOS Keychain (v0.4.2, 2.4); never written to plain files, never mounted into the VM, never committed.
 - Reset is one command and leaves nothing on macOS except repo changes the user keeps.
 - A small Rust CLI owns the whole lifecycle, built from replaceable modules, so a UI can sit on top later.
 
@@ -126,7 +126,9 @@ Why the login stays (even though "all is local"): an unauthenticated OpenCode se
 1. `sandcastle up` checks `bw status`. If not logged in, it logs in: with the API key from the macOS Keychain entries `bitwarden-client-id` and `bitwarden-client-secret` if they exist (see `README.md`), otherwise interactively. If locked, it runs `bw unlock` interactively and keeps `BW_SESSION` in memory for that one command only. After unlocking it runs `bw sync`: `bw` downloads the vault only at login, so items added later were not found (2026-12-06). Offline, the last copy is used.
 2. Resolves every reference in the config (`bitwarden://<item>/<field>` with field `password`, `username`, `uri` or `notes`; `env://NAME` for an environment variable) and hands the values to the relay in memory. Each vendor's `api_key` must be a reference; `base_url` may be one. Every vendor is read at unlock (2026-12-06): a vendor whose key cannot be read is listed with the reason and does not stop the session, only boxes that use it. `Session::reload_vendors` reads the vendors and keys again (Retry in the app), with the master password again. Only a failed unlock is fatal. In the owner's vault the item is a Login with the gateway URL in the website field and the key in the password field.
 3. The box gets only a dummy key and the relay's address.
-4. `sandcastle down` stops the relay; the key is gone.
+4. `sandcastle down` stops the relay; the key is gone from memory.
+
+**Keychain cache (v0.4.2, owner decision 2026-12-07):** every value read from the store (`bitwarden://` references only, never `env://`) is also kept in the login Keychain, service `sandcastle key cache`, account the reference (`secrets::KeyCache`, `src/secrets/keychain.rs`, written with the Security framework so the value never appears in a command line). A session takes values from there and unlocks the store only for references the cache lacks (`Resolver::needs_store`, `session::needs_store_password` checks attributes only, so it never makes macOS ask). Bitwarden stays the source: when the gateway answers 401 or 403 to `/v1/models` at box start (`relay::llm::KeyRefused`), `Session::key_refused` forgets the vendor's cached values and marks it failed, so Retry or the next session reads the vault. Mid-run refusals are only logged. No Keychain-only keys (owner answer 33). `sandcastle forget-keys` and Forget stored keys in the app remove them all (owner answer 34). The Keychain lets the writing program read silently; the CLI reading what the app wrote (or the reverse) gets macOS's allow-access question once. Rationale: the Mac is trusted (out of scope: malware on the Mac), like Git credentials in the Keychain; a key there is budget-capped and the master password, which opens the whole vault, is still never stored. Not verified on a Mac yet.
 
 Rule set by the owner (2026-11-12): **all secrets are obtained at the start of the session, then everything runs unattended.** `up` begins with one secrets phase: Bitwarden login if needed, one vault unlock (master password), and resolving every secret reference the session will need, including any added later (for example a GitHub token). Nothing may prompt after that phase. One master password prompt per `up` is accepted. The same applies to other credentials `up` needs, such as `sudo` for the pf rule.
 
@@ -185,7 +187,8 @@ block return out quick on <bridge> all
 - pf is enabled with a reference token (`pfctl -E`) and released with `pfctl -X` on `down`.
 - Needs root, once per `up`: in the secrets phase `up` starts a small root helper through `sudo` (`src/firewall.rs`). The helper waits, loads the rules when `up` sends them and removes them once the box has stopped (Ctrl-C, or `down` from another terminal), then releases the pf token when its input closes, so no second prompt is needed. If its input closes while a box still has rules, it fails closed (see section 12). The helper ignores terminal signals so Ctrl-C cannot kill it before the cleanup.
 - `up --no-firewall` skips all of this with a warning. It exists for testing without root.
-- The prompt per `up` stays (owner decision, 2026-11-13). A root helper installed by `init` with a passwordless sudoers rule was offered and not chosen. Instead the owner enables Touch ID for `sudo` (`/etc/pam.d/sudo_local`, see `README.md`), so the prompt is a fingerprint. No code depends on it.
+- The prompt per `up` stayed until v0.4.2 (owner decision, 2026-11-13; a passwordless sudoers rule was offered and not chosen). Touch ID for `sudo` (`/etc/pam.d/sudo_local`, see `README.md`) makes it a fingerprint. No code depends on it.
+- **Firewall service (v0.4.2, owner decision 2026-12-07):** `sandcastle firewall-service` (hidden subcommand, `firewall::serve_service`) runs as root under launchd, registered by the app with SMAppService (`ui/src/service.rs`, plist `ui/launchd/io.github.cburkhal.sandcastle.firewall.plist`, put into `Contents/Library/LaunchDaemons` by `ui/tauri.bundle.conf.json`); the owner allows it once in System Settings. A session tries its socket first (`Firewall::connect_service`) and falls back to `sudo` when it is missing or refuses the user. Socket `/var/run/sandcastle/firewall.sock`, folder root:admin 0750, socket 0660: only admin users connect, enforced by the kernel; admins could get root with `sudo` anyway. Protocol: greeting `sandcastle-firewall 1`, then the helper's status, then `load <box> <bridgeN> <private IPv4 subnet /16-/30> <gateway> <1-4 ports> <agent port or ->`, `unload <box>`, `blocked`. The service never takes rule text: `parse_request` checks the values and `rules()` writes the same rules as for `sudo`, and the gateway must be on that bridge (`interface_for`), so a client can only confine a box's own bridge. Per connection it runs the same `HELPER` script as `sudo` does, so cleanup and fail closed are unchanged; `AbandonProcessGroup` lets a helper finish when the service stops. It adds a missing anchor line and links `/usr/local/bin/sandcastle` to its own program before answering. After an in-place app update it exits once no session is connected, so launchd starts the new program. Tested with a socket pair and a fake `pfctl`; not run on a Mac yet. `init` still uses `sudo` for the anchor line.
 
 ### 2.7 Claude Code boxes (2026-12-06)
 
@@ -276,7 +279,7 @@ Allowlist changes come only from host config. A file inside the repo must never 
 
 ### Rust building blocks
 
-`clap` (CLI), `tokio` + `hyper` (relay), `serde` + `toml` (config). No Keychain dependency in v1 (question 1 answered no). All widely used, permissive licenses.
+`clap` (CLI), `tokio` + `hyper` (relay), `serde` + `toml` (config). `security-framework` for the Keychain cache (v0.4.2; macOS only, already in the lock file through rustls) and `objc2` for SMAppService in the app. All widely used, permissive licenses.
 
 ---
 
@@ -297,6 +300,7 @@ In v1, `up` runs in the foreground: the relay lives as long as that terminal; Ct
 | `sandcastle claude-login [--path p]` | Logs a running Claude Code box in to the owner's subscription, once per box |
 | `sandcastle claude [--path p]` | Claude Code on this terminal, inside the running box |
 | `sandcastle hosts [add\|remove <host>...] [--path p]` | Shows the global allowlist and the box's extra hosts, or changes the extra hosts (applies at the next start) |
+| `sandcastle forget-keys` | Removes the LLM keys kept in the macOS Keychain; the next start reads them from the vault |
 | `sandcastle reset [path]` | Deletes box, network, home volume and workspace volume (warns about unfetched commits); host repo untouched |
 | `sandcastle log [path]` | Relay log: allowed/blocked hosts, LLM request count |
 
@@ -376,7 +380,7 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | Clone-and-fetch instead of a read-write repo mount | Agent-writable `.git/config` runs code on any host Git command, not only on push; owner does not need live editing on macOS |
 | `sandcastle fetch`, then manual merge and push (agent PRs pending Q2) | No Git creds in box; human review gate |
 | `github.com` and `codeload.github.com` stay in the default allowlist | Dependencies need them; exfiltration with a foreign token is accepted (dropping them was considered and rejected) |
-| No Keychain cache in v1 (Q1) | No second copy of the key on disk |
+| No Keychain cache in v1 (Q1; superseded 2026-12-07, see below) | No second copy of the key on disk |
 | Shell spike first, then Rust (Q4) | Unverified vmnet assumptions decide the design |
 | Agent config bundled in sandcastle (Q5) | One repo, one pin |
 | Invisible login confirmed (Q6) | See 2.2 |
@@ -394,13 +398,13 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | Only the gateway's models are offered (`enabled_providers`) (2026-11-13) | OpenCode's built-in free models cannot work in the box and one was the default |
 | sandcastle starts the `container` service itself (2026-11-13) | `init` and `up` failed after a reboot |
 | v0.1 is released by a PR from `spike` to `main` (2026-11-13) | Owner request |
-| No secrets agent and no Keychain cache for the CLI (2026-11-13) | One prompt per `up` is good enough; the app is the long-lived session instead |
+| No secrets agent and no Keychain cache for the CLI (2026-11-13; the cache superseded 2026-12-07) | One prompt per `up` is good enough; the app is the long-lived session instead |
 | App with Tauri 2, chat stays in the browser (2026-11-13) | The app stays Rust and reuses the library; no web view that shows agent output |
 | App collects the Bitwarden master password in its own field and passes it to `bw unlock --passwordenv` | `bw` can only prompt on a terminal. Cost: the password passes through sandcastle's memory once |
 | App asks for `sudo` with `sudo -A` and an askpass dialog; Touch ID still comes first | Reuses the existing root helper unchanged. A registered privileged helper needs the Developer ID and comes with signing |
 | A box does not need a Git repository (2026-11-13) | The agent can get or create a repo in the chat; requiring one blocked starting a box for a plain folder |
 | Distribution: signed app as a Homebrew cask in a tap, CLI inside the app bundle | One install for both; owner is setting up a Developer ID |
-| The admin prompt per session stays, as a fingerprint (2026-11-13) | A registered privileged helper (`SMAppService`) is the app-like answer but days of work; a passwordless sudo rule was declined again |
+| The admin prompt per session stays, as a fingerprint (2026-11-13; superseded 2026-12-07 by the firewall service) | A registered privileged helper (`SMAppService`) is the app-like answer but days of work; a passwordless sudo rule was declined again |
 | A box keeps its folder (2026-11-13) | It is the source (read-only `.git`), the destination of fetch and push, and the box's name; a box without one could hand nothing over |
 | A folder that holds repos one level down gets all of them in one box, fetch and push per repo (2026-12-06) | Owner: the agent needs two repos at once (a stack and its tests). One level only, so the scan stays predictable; every repo still comes in only as a read-only `.git` |
 | Push is done by the Mac with the owner's Git setup, not by a token in the relay (2026-11-13) | No new secret, any remote, no Git protocol in the relay |
@@ -420,6 +424,8 @@ Start with **zero plugins and zero MCP servers**. Each plugin runs third-party c
 | "Claude (subscription)" is a choice next to the vendors; the agent is per box and the global `[agent] kind` goes (2026-12-06) | Owner decisions 1 and 2 on the design |
 | Claude Code sessions run in auto mode, bypass mode stays forbidden (2026-12-06) | Owner decision, replacing "keep the permission prompts": approving every command on a phone is tedious and the box already limits the damage |
 | Claude Code updates only with a sandcastle release (2026-12-06) | Owner decision; pinned by a lockfile |
+| Keychain cache for the values read from Bitwarden, Bitwarden stays the source (2026-12-07), replacing "no Keychain cache" (Q1, 2026-11-13) | Owner: startup was slow (`bw unlock` and `bw sync`) and needed two passwords every time; the Mac is trusted, as it is for Git credentials. The master password is still never stored |
+| A root firewall service registered with SMAppService instead of `sudo` per session (2026-12-07), replacing "the admin prompt per session stays" | Owner: no prompt at unlock. Limited to admin users and to structured requests, so it offers less than the `sudo` it replaces; `sudo` stays as the fallback |
 | Per-box extra hosts on top of `[egress] allow`, in the box record (2026-12-06) | Owner chose this over an allowlist per vendor: where model requests go and what the agent may download are separate questions. Claude Code boxes will need Anthropic's hosts only for themselves |
 
 ---
@@ -437,7 +443,7 @@ Do not silently decide these. Ask the owner, or implement the proposal and flag 
 
 ## 9. Current status and next steps
 
-**Status:** v0.4.1 (2026-12-07); v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
+**Status:** v0.4.2 in progress (2026-12-07): Keychain cache and firewall service, written and unit-tested, not yet run on a Mac; v0.4.1 released. v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
 
 **Step 1: manual spike. Done on 2026-11-12**, results and evidence in `spike/NOTES.md`. All nine items ran with Apple `container` 1.7.1 and OpenCode 2.2.7:
 
@@ -502,6 +508,7 @@ A second front end in `ui/` (Tauri 2), on the same library as the CLI. UI draft:
 - **Session model:** the app is one session (`src/core/session.rs`). Unlock runs the secrets phase once: `sudo` for one root helper that serves all boxes, then the vault. Boxes start and stop inside the session (`up::plan`, `up::start`, `RunningBox::stop`). Lock or quit stops every box and drops the session, which drops the secrets and makes the helper remove all rules. The CLI uses the same code with one session per `up`.
 - **Window:** static HTML, CSS and JS in `ui/web/`, no bundler and no npm dependencies. Strict CSP, no remote content, no inline script. Its only powers are the commands in `ui/src/main.rs` and the folder picker (`ui/capabilities/default.json`). Text from the system is set as text, never as HTML.
 - **Chat:** opened in the default browser through a fresh one-time link (`UiGateway::new_login_url`), which replaces any unused earlier link. The link lands in the newest chat session, or a new one (`Agent::landing_path`); the login path is under `/auth/` because OpenCode's service worker answers other navigations from its cache. A box keeps its chat port across starts when the port is still free (`ui_port` in the box record).
+- **Unlock without prompts (v0.4.2):** Settings has an Unlocking section: the firewall service's state with Turn on (register, then System Settings opens for the approval), Open System Settings, Turn off (`firewall_service` command), and Forget stored keys (`forget_keys`). `status` reports `service` (`on`, `needs_approval`, `off`, `unavailable` for a build without the CLI in its bundle). The unlock form hides the `sudo` hint when the service is on, suggests it otherwise, and shows the password field only when a key is not cached.
 - **Unlock and Touch ID:** `sudo -A` goes straight to the askpass program and never offers Touch ID; plain `sudo` offers it even without a terminal (checked 2026-11-13). So `Firewall::start` tries plain `sudo` first and falls back to `sudo -A` with the dialog. `Session::open` reports its steps through a callback; the window shows them next to a spinner while a command runs (`progress` command).
 - **Refused pushes:** when the agent pushes while the box's mode is `off`, the app shows a notice once per branch and run of the box (`push::refused`, a list in `boxes/<box>/push-refused.json`), so the owner knows there is work to fetch.
 - **Errors:** every command failure is shown as a banner with what was attempted and the cause, until dismissed or the next command. A box that stops by itself, and boxes that could not be stopped at lock, are reported, not swallowed.
