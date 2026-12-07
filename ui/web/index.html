@@ -72,13 +72,7 @@
 
   <!-- Fixed: what went wrong and what happened by itself, always in view. -->
   <div id="pinned">
-    <div id="error" role="alert" hidden>
-      <div>
-        <p id="error-title"></p>
-        <p id="error-detail"></p>
-      </div>
-      <button id="error-close">Dismiss</button>
-    </div>
+    <ul id="errors" aria-live="assertive"></ul>
     <ul id="notices" role="status"></ul>
     <p id="busy" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
   </div>
@@ -292,6 +286,7 @@
   <!-- Fixed: unsaved text fields, or a restart that would apply them. -->
   <div id="savebar" hidden>
     <p id="savebar-text"></p>
+    <button id="savebar-stay" type="button" hidden>Keep editing</button>
     <button id="savebar-discard" type="button">Discard</button>
     <button id="savebar-save" type="button">Save</button>
     <button id="savebar-restart" class="decide" type="button" hidden>Save and restart</button>

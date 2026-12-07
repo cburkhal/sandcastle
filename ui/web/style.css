@@ -65,6 +65,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: r
 #scroll { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 20px; padding: 20px 28px 28px; }
 #savebar { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 28px; border-top: 1px solid var(--wait-line); background: var(--wait-ground); }
 #savebar p { flex: 1; color: var(--wait); font-weight: 600; font-size: 13px; }
+#savebar.asking { border-top-width: 2px; }
+#savebar.asking p { font-size: 14px; }
 #savebar button { min-height: 36px; font-size: 13px; }
 main:has(#savebar:not([hidden])) #toasts { bottom: 72px; }
 #toasts { position: absolute; right: 20px; bottom: 20px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: min(460px, 80%); pointer-events: none; }
@@ -123,14 +125,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #branches:empty { display: none; }
 #branches li { padding: 10px 14px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
 #branches li + li { border-top: 1px solid var(--line); }
-#error, #notices li {
+#errors li, #notices li {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
   padding: 12px 14px; border-radius: 8px;
 }
-#error { background: var(--error-ground); color: var(--error); border: 1px solid var(--error-line); }
-#error-title { font-weight: 600; }
-#error-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
-#error button, #notices button { flex: none; min-height: 32px; padding: 0 12px; font-size: 13px; }
+#errors { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+#errors:empty { display: none; }
+#errors li { background: var(--error-ground); color: var(--error); border: 1px solid var(--error-line); }
+#errors .error-box { display: inline-block; margin-bottom: 4px; padding: 1px 8px; border: 1px solid var(--error-line); border-radius: 999px; font-size: 12px; font-weight: 600; }
+#errors .error-title { font-weight: 600; }
+#errors .error-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+#errors .error-actions { flex: none; display: flex; gap: 8px; }
+#errors button, #notices button { flex: none; min-height: 32px; padding: 0 12px; font-size: 13px; }
+.badge.error-mark { background: var(--error); color: var(--ground); }
 #notices { list-style: none; display: flex; flex-direction: column; gap: 8px; }
 #notices:empty { display: none; }
 #notices li { background: var(--panel); border: 1px solid var(--line); overflow-wrap: anywhere; }

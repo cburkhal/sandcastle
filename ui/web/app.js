@@ -45,11 +45,77 @@ let loaded = false;
 
 const folderName = (path) => path.split("/").filter(Boolean).pop() || path;
 
-// An error stays until it is dismissed or the next command starts.
-function showError(title, error) {
-  $("error-title").textContent = title;
-  $("error-detail").textContent = error instanceof Error ? error.message : String(error);
-  $("error").hidden = false;
+// Errors stay pinned until dismissed, or until the next command for the same
+// box (or, without a box, the next window-wide command). An error that
+// belongs to a box carries its folder, so it is clear which box failed even
+// after switching to another one.
+let errors = [];
+let errorIds = 0;
+function showError(title, error, repo = null) {
+  errors = errors.filter((e) => !(e.repo === repo && e.title === title));
+  errors.push({ id: ++errorIds, title, detail: error instanceof Error ? error.message : String(error), repo });
+  drawnErrors = "";
+  renderErrors();
+}
+
+function clearErrors(repo) {
+  const before = errors.length;
+  errors = errors.filter((e) => e.repo !== repo);
+  if (errors.length !== before) { drawnErrors = ""; renderErrors(); }
+}
+
+const repoOf = (name) => (current.boxes.find((b) => b.name === name) || {}).repo || null;
+
+// Redrawn only on change, so a Dismiss button keeps its focus.
+let drawnErrors = "";
+function renderErrors() {
+  const shown = (repo) => {
+    const box = current.boxes.find((b) => b.repo === repo);
+    return Boolean(box) && view === null && selected === box.name;
+  };
+  const drawn = JSON.stringify(errors.map((e) => [e.id, e.repo && shown(e.repo)]));
+  if (drawn === drawnErrors) return;
+  drawnErrors = drawn;
+  $("errors").replaceChildren(...errors.map((e) => {
+    const item = document.createElement("li");
+    item.setAttribute("role", "alert");
+    const text = document.createElement("div");
+    if (e.repo) {
+      const tag = document.createElement("span");
+      tag.className = "error-box";
+      tag.textContent = folderName(e.repo);
+      tag.title = e.repo;
+      text.append(tag);
+    }
+    const title = document.createElement("p");
+    title.className = "error-title";
+    title.textContent = e.title;
+    const detail = document.createElement("p");
+    detail.className = "error-detail";
+    detail.textContent = e.detail;
+    text.append(title, detail);
+    const actions = document.createElement("div");
+    actions.className = "error-actions";
+    const box = e.repo && current.boxes.find((b) => b.repo === e.repo);
+    if (box && !shown(e.repo)) {
+      const show = document.createElement("button");
+      show.textContent = "Show box";
+      show.addEventListener("click", () => selectBox(box.name));
+      actions.append(show);
+    }
+    const close = document.createElement("button");
+    close.textContent = "Dismiss";
+    close.setAttribute("aria-label", e.repo ? `Dismiss the error for ${folderName(e.repo)}` : "Dismiss the error");
+    close.addEventListener("click", () => {
+      errors = errors.filter((other) => other.id !== e.id);
+      drawnErrors = "";
+      renderErrors();
+      render();
+    });
+    actions.append(close);
+    item.append(text, actions);
+    return item;
+  }));
 }
 
 // A short confirmation near the bottom of the window that fades by itself.
@@ -83,7 +149,7 @@ async function run(what, action) {
   if (what.box) return runForBox(what, action);
   if (busy) return false;
   busy = { kind: what.kind, box: null };
-  $("error").hidden = true;
+  clearErrors(null);
   $("busy-text").textContent = what.busy;
   $("busy").hidden = false;
   render();
@@ -117,13 +183,15 @@ async function run(what, action) {
 async function runForBox(what, action) {
   if (busy || boxBusy[what.box]) return false;
   boxBusy[what.box] = { kind: what.kind, text: what.busy };
+  const repo = repoOf(what.box);
+  clearErrors(repo);
   render();
   let ok = true;
   try {
     await action();
   } catch (error) {
     ok = false;
-    showError(what.failed, error);
+    showError(what.failed, error, repo);
   }
   delete boxBusy[what.box];
   await refresh();
@@ -211,6 +279,13 @@ function boxRow(box) {
   }
   label.append(name, state);
   select.append(dot, label);
+  if (errors.some((e) => e.repo === box.repo)) {
+    const mark = document.createElement("span");
+    mark.className = "badge error-mark";
+    mark.textContent = "!";
+    mark.title = "Failed: see the message above";
+    select.append(mark);
+  }
   if (box.requests.length > 0) {
     const badge = document.createElement("span");
     badge.className = "badge";
@@ -218,12 +293,7 @@ function boxRow(box) {
     badge.title = `${box.requests.length} waiting for you`;
     select.append(badge);
   }
-  select.addEventListener("click", () => {
-    if (selected !== box.name) { confirming = null; $("branches").replaceChildren(); }
-    selected = box.name;
-    view = null;
-    render();
-  });
+  select.addEventListener("click", () => selectBox(box.name));
   row.append(select);
 
   if (box.placeholder) return row;
@@ -276,6 +346,7 @@ function render() {
   $("boot").hidden = loaded;
   $("scroll").hidden = !loaded;
   $("boxes").replaceChildren(...boxes.map(boxRow));
+  renderErrors();
 
   $("version").textContent = current.version || "";
   $("session-state").textContent = current.unlocked ? "Unlocked" : "Locked";
@@ -482,12 +553,13 @@ function inlineStatus() {
   };
 }
 
-// Quick actions: no busy state, an error shows in the banner.
-async function quick(failed, action) {
+// Quick actions: no busy state, an error is pinned, with its box's folder
+// when `repo` is given.
+async function quick(failed, action, repo = null) {
   try {
     await action();
   } catch (error) {
-    showError(failed, error);
+    showError(failed, error, repo);
   }
 }
 
@@ -891,15 +963,51 @@ const formVendors = () => [...$("vendors").querySelectorAll(".vendor")].map((row
     : { name, base_url, api_key: key, new_key: null };
 }).filter((vendor) => vendor.name.trim() || vendor.base_url.trim() || vendor.new_key || !vendor.api_key.startsWith("keychain://") && vendor.api_key.trim());
 
-// Closing drops unsaved edits; the next open shows the saved settings.
-function closeSettings() {
-  view = null;
-  settingsDirty = false;
-  render();
-  $("open-settings").focus();
+// Leaving unsaved edits (Settings, or the selected box's hosts) asks first:
+// the save bar turns into the question, and `leaving` waits for the answer.
+// Keep editing drops it; Discard or Save goes on.
+let leaving = null;
+function unsavedHere() {
+  if (view === "settings") return settingsDirty;
+  const box = current.boxes.find((b) => b.name === selected);
+  return view === null && Boolean(box) && !box.placeholder && hostsEdited(box);
 }
 
-$("open-settings").addEventListener("click", () => (view === "settings" ? closeSettings() : openSettings()));
+function leave(then) {
+  if (!unsavedHere()) { leaving = null; then(); return; }
+  leaving = then;
+  render();
+  $("savebar-save").focus();
+}
+
+function goOn() {
+  const then = leaving;
+  leaving = null;
+  if (then) then();
+  else render();
+}
+
+function selectBox(name) {
+  if (selected === name && view === null) return;
+  leave(() => {
+    if (selected !== name) { confirming = null; $("branches").replaceChildren(); }
+    if (view === "settings") settingsDirty = false;
+    selected = name;
+    view = null;
+    render();
+  });
+}
+
+function closeSettings() {
+  leave(() => {
+    view = null;
+    settingsDirty = false;
+    render();
+    $("open-settings").focus();
+  });
+}
+
+$("open-settings").addEventListener("click", () => (view === "settings" ? closeSettings() : leave(openSettings)));
 $("settings-close").addEventListener("click", closeSettings);
 $("egress").addEventListener("input", showNewHosts);
 $("egress-private").addEventListener("input", showNewHosts);
@@ -917,7 +1025,7 @@ async function saveSettings() {
   };
   const ok = await run({ busy: "Saving the settings.", failed: "Could not save the settings", kind: "settings" },
     () => invoke("save_settings", { settings }));
-  if (!ok) return;
+  if (!ok) return false;
   try {
     savedSettings = await invoke("get_settings");
     fillSettings();
@@ -926,6 +1034,7 @@ async function saveSettings() {
   }
   toast("Saved. Boxes started from now on use it; running boxes offer a restart.");
   render();
+  return true;
 }
 
 $("check-again").addEventListener("click", () => run(
@@ -1111,13 +1220,14 @@ async function startBox(path, name, vendor = null, agent = null) {
   }
   newStarts.add(path);
   selected = `new:${path}`;
+  clearErrors(path);
   render();
   let ok = true;
   try {
     await invoke("start_box", { path, vendor, agent });
   } catch (error) {
     ok = false;
-    showError(failed, error);
+    showError(failed, error, path);
   }
   newStarts.delete(path);
   await refresh();
@@ -1138,7 +1248,7 @@ for (const [id, purpose, what] of [["claude-login", "login", "log in"], ["claude
       const command = await invoke("box_terminal", { name, purpose });
       terminalNote = { box: name, text: `A new Terminal window runs it, to ${what}: ${command}` };
       render();
-    });
+    }, repoOf(name));
   });
 }
 
@@ -1256,18 +1366,28 @@ function renderSavebar(box, working) {
     else if (box.running && box.hosts_pending) mode = "restart";
   }
   savebarFor = mode && box ? { mode, box: box.name } : mode ? { mode } : null;
+  // The question is only for unsaved edits: once they are gone (saved, or
+  // typed back), it is dropped and the owner clicks where they wanted again.
+  if (leaving && mode !== "settings" && mode !== "hosts") leaving = null;
+  const asking = Boolean(leaving);
   $("savebar").hidden = mode === null;
+  $("savebar").classList.toggle("asking", asking);
   if (mode === null) return;
   const mine = box && Boolean(boxActivity(box));
-  $("savebar-text").textContent = mode === "settings" ? "Unsaved changes"
+  $("savebar-text").textContent = asking
+    ? (mode === "settings" ? "Leave Settings? Your changes are not saved yet." : "Leave this box? Its hosts are not saved yet.")
+    : mode === "settings" ? "Unsaved changes"
     : mode === "hosts" ? "Unsaved changes to this box's hosts"
     : "Restart the box to use its new hosts";
+  $("savebar-stay").hidden = !asking;
   $("savebar-discard").hidden = mode === "restart";
+  $("savebar-discard").textContent = asking ? "Discard and leave" : "Discard";
   $("savebar-save").hidden = mode === "restart";
-  $("savebar-save").className = mode === "settings" ? "primary" : "";
-  $("savebar-restart").hidden = mode === "settings" || !(box && box.running);
+  $("savebar-save").textContent = asking ? "Save and leave" : "Save";
+  $("savebar-save").className = mode === "settings" || asking ? "primary" : "";
+  $("savebar-restart").hidden = asking || mode === "settings" || !(box && box.running);
   $("savebar-restart").textContent = mode === "hosts" ? "Save and restart" : "Restart box";
-  for (const id of ["savebar-discard", "savebar-save", "savebar-restart"]) $(id).disabled = working || mine;
+  for (const id of ["savebar-stay", "savebar-discard", "savebar-save", "savebar-restart"]) $(id).disabled = working || mine;
 }
 
 function showNewBoxHosts() {
@@ -1306,16 +1426,27 @@ async function saveBoxHosts() {
   return ok;
 }
 
-$("savebar-save").addEventListener("click", () => {
+$("savebar-save").addEventListener("click", async () => {
   if (!savebarFor) return;
-  if (savebarFor.mode === "settings") saveSettings();
-  else saveBoxHosts();
+  // Saving redraws the bar, which drops the question; keep where to go.
+  const then = leaving;
+  const ok = savebarFor.mode === "settings" ? await saveSettings() : await saveBoxHosts();
+  // A failed save stays here, with its error pinned above.
+  if (ok && then) { leaving = then; goOn(); }
 });
 $("savebar-discard").addEventListener("click", () => {
   if (!savebarFor) return;
-  if (savebarFor.mode === "settings") { fillSettings(); return; }
-  hostsDirty = false;
-  hostsShown = null;
+  const then = leaving;
+  if (savebarFor.mode === "settings") fillSettings();
+  else {
+    hostsDirty = false;
+    hostsShown = null;
+  }
+  leaving = then;
+  goOn();
+});
+$("savebar-stay").addEventListener("click", () => {
+  leaving = null;
   render();
 });
 $("savebar-restart").addEventListener("click", async () => {
@@ -1373,7 +1504,6 @@ $("vendor-retry").addEventListener("click", async () => {
     () => invoke("retry_vendors", { password }));
 });
 
-$("error-close").addEventListener("click", () => { $("error").hidden = true; });
 
 $("unlock").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1401,7 +1531,7 @@ $("add").addEventListener("click", async () => {
   }
   if (!path) return;
   // There is always a choice: a vendor, or Claude with the subscription.
-  openNewBox(path);
+  leave(() => openNewBox(path));
 });
 
 $("delete").addEventListener("click", () => { confirming = selected; render(); $("delete-no").focus(); });
@@ -1425,7 +1555,7 @@ $("delete-yes").addEventListener("click", async () => {
 $("chat").addEventListener("click", () => quick("Could not open the chat", async () => {
   await invoke("open_chat", { name: selected });
   toast("Opened in your browser.");
-}));
+}, repoOf(selected)));
 
 $("fetch").addEventListener("click", () => run(
   { busy: "Fetching the agent's commits", failed: "Could not fetch the agent's commits", kind: "fetch", box: selected },
