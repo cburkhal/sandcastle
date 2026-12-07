@@ -11,11 +11,10 @@ cask "sandcastle" do
 
   url "https://github.com/cburkhal/sandcastle/releases/download/v#{version}/sandcastle_#{version}_aarch64.dmg"
   name "sandcastle"
-  desc "One OpenCode instance per Git repo, each in its own Apple container VM"
+  desc "AI coding agents on macOS, each in its own Apple container VM, with no keys inside"
   homepage "https://github.com/cburkhal/sandcastle"
 
   depends_on arch: :arm64
-  depends_on formula: "bitwarden-cli"
   depends_on macos: :tahoe
 
   app "sandcastle.app"
@@ -27,9 +26,10 @@ cask "sandcastle" do
   ]
 
   caveats <<~EOS
-    sandcastle also needs Apple's `container`, which is not in Homebrew:
-      https://github.com/apple/container/releases
-    Then run `sandcastle init` once and `sandcastle doctor` to check the setup.
+    Open sandcastle once: its setup list installs Apple's `container` (not in
+    Homebrew) and builds the box image.
+    Keys stay in the macOS Keychain by default. For keys in Bitwarden, also
+    `brew install bitwarden-cli`.
     Do not also install the formula cburkhal/tap/sandcastle: both provide the
     `sandcastle` command.
     `brew uninstall` leaves the box image, networks and volumes in `container`,

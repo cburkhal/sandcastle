@@ -1,324 +1,186 @@
 # sandcastle
 
-One OpenCode instance per Git repo, each in its own Apple `container` VM on macOS. The LLM key and Git credentials never enter the VM.
+Run an AI coding agent on your Mac without handing it your Mac. Each folder you add gets its own box: a small Linux VM made with Apple `container`, with an agent inside that works on its own copy of your code. You chat with it in the browser (OpenCode) or in the Claude app (Claude Code with your subscription).
 
-Status: v0.1. The design is verified by a shell spike and an end-to-end check. The CLI starts a hardened box and the relay: you can chat with OpenCode in the browser, and the box reaches only the LLM gateway and the allowlisted hosts. The design lives in [CLAUDE.md](CLAUDE.md), the spike results in [spike/NOTES.md](spike/NOTES.md).
+The agent may do anything inside its box, without asking. The box decides what it can reach:
 
-## Requirements
+- **No keys inside.** Your LLM key stays on the Mac; a relay adds it to the agent's requests on the way out. Git credentials never enter the box.
+- **One way out.** The box has no internet and no DNS. Everything goes through the relay, which lets through only the hosts you allow and logs the rest. A firewall rule keeps the box away from other services on your Mac and your network.
+- **Your repo is read-only to it.** The agent works on its own clone. Its commits reach your repo only when you fetch them, or when you let it push a `sandcastle/<branch>`, which your Mac publishes for it.
+- **Nothing of yours mounted.** No home folder, no SSH agent, no Keychain. Reset deletes the box and leaves your folder as it was.
 
-- Apple silicon Mac, macOS 26 or newer (tested on macOS 27.0.1).
-- Apple `container` (tested with 1.7.1).
-- Bitwarden CLI `bw` (tested with 2026.10.1).
-- Homebrew, for `bw`, Rust and the spike's proxy.
-- Rust, to build sandcastle (`brew install rust`; tested with 1.99.1).
-- Admin rights: the firewall (pf) rules that keep the box away from other services on the Mac need root. Either turn on the firewall service once in the app's settings (then nothing asks), or `sudo` asks once in `init` and once per `up`. With Touch ID for `sudo` (below) that is a fingerprint, not a typed password.
+What it does not protect against: an agent sending your code to a host you allowed (keep the list short), code you merge without reading it, and malware already on your Mac.
 
-## Install Apple `container`
+Status: v0.5, used daily by its author on one Mac. The design and its reasons are in [CLAUDE.md](CLAUDE.md).
 
-`container` is Apple's open-source tool that runs each Linux container in its own lightweight VM. Source and releases: https://github.com/apple/container
+## Install
 
-1. Download the signed installer package (`container-<version>-installer-signed.pkg`) from the [releases page](https://github.com/apple/container/releases). Use the version above or newer.
-2. Open the package and follow the installer. It asks for an admin password and installs under `/usr/local`.
-3. Check it:
+You need an Apple silicon Mac with macOS 26 or newer, and admin rights on it.
 
-   ```
-   container --version
-   ```
-
-There is no need to run `container system start`: sandcastle starts the service when it is down (after a reboot, for example) and lets it download the default Linux kernel on first start.
-
-Later:
-
-- Update: `/usr/local/bin/update-container.sh` (latest release), or `-v <version>` for a specific one.
-- Remove: `/usr/local/bin/uninstall-container.sh -d` deletes the tool and its data, `-k` keeps the data.
-
-`container` flags change between releases. sandcastle is tested against the version listed above; after an update, re-run the spike scripts before trusting it.
-
-## Touch ID for sudo (optional)
-
-`sandcastle up` needs root once, to load the firewall rules. To confirm with a fingerprint instead of typing the macOS password, enable Touch ID for `sudo` once. macOS keeps this file across updates:
-
-```
-sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
+```bash
+brew install --cask cburkhal/tap/sandcastle
 ```
 
-The file must then contain the line `auth       sufficient     pam_tid.so`. To undo it: `sudo rm /etc/pam.d/sudo_local`. This changes `sudo` for every terminal on the Mac, not only for sandcastle. With the lid closed or over SSH, `sudo` falls back to the password.
+Or download the `.dmg` from the [latest release](https://github.com/cburkhal/sandcastle/releases/latest). The app is signed and notarized, and contains the `sandcastle` command-line tool.
 
-## Install the Bitwarden CLI
+## First start
 
-sandcastle reads secrets from Bitwarden through `bw`. Nothing secret is written to disk or to config files.
+Open sandcastle. Until everything is in place it shows a setup list; each step says what it found and offers the fix:
 
-```
-brew install bitwarden-cli
-bw --version
-```
+1. **Apple container**: Download and install fetches Apple's signed installer (the version sandcastle is tested with, checked against a pinned SHA-256) and opens macOS Installer, which asks for your admin password.
+2. **Box image**: builds by itself once `container` is installed. It takes a few minutes and needs no password.
+3. **LLM gateway**: Open settings, add a vendor and paste its key (see below).
 
-Log in once. Only if your vault is not on bitwarden.com (EU cloud or self-hosted), set the server first with `bw config server https://<bitwarden-host>`.
+Then press **Unlock**. macOS asks for Touch ID or your password once, to load the firewall rules. To skip even that, turn on the firewall service once in Settings, Unlocking (see [Admin prompts](#admin-prompts)).
 
-Either log in interactively with `bw login`, or with a personal API key kept in the macOS Keychain (create the key in the Bitwarden web vault under Settings > Security > Keys, and store the two values once with `security add-generic-password -a "$USER" -s bitwarden-client-id -w` and the same for `bitwarden-client-secret`):
+### Vendors and keys
 
-```
-export BW_CLIENTID=$(security find-generic-password -a "$USER" -s "bitwarden-client-id" -w)
-export BW_CLIENTSECRET=$(security find-generic-password -a "$USER" -s "bitwarden-client-secret" -w)
-bw login --apikey
-unset BW_CLIENTID BW_CLIENTSECRET
-```
+A vendor is where the agent's model requests go: any OpenAI-compatible gateway, for example LiteLLM, Requesty or OpenRouter. In Settings, Vendors, give it a name, its URL (`https://...`, with or without `/v1`) and its key. The key goes into the macOS Keychain, never into the config file and never into a box. The agent can use every model the gateway lists.
 
-### Without Bitwarden (v0.5)
+Give sandcastle its own key, with a monthly budget and an expiry if your gateway supports them: while a box runs, the agent spends from it.
 
-Bitwarden is optional. By default (`[secrets] default = "keychain"`) a vendor's key lives only in the macOS Keychain: paste it in the app's settings, or
+Several vendors are fine, for example one for work and one private. Each box uses one, chosen when you add the box.
 
-```
-sandcastle key set work --url https://<gateway-host>
-```
+Keys can also come from Bitwarden instead of the Keychain; see [Keys in Bitwarden](#keys-in-bitwarden).
 
-which asks for the key without showing it (or reads it from a pipe), stores it under the Keychain service "sandcastle keys" and writes `api_key = "keychain://work"` into the config. Nothing else to install, and no password at unlock. Settings > Key storage picks the default for new vendors; each vendor can use the other one. The Bitwarden steps below apply only if you choose Bitwarden.
+## Everyday use
 
-### Login, unlock and the master password
+- **Add a folder** with `+`. A Git repository is cloned into its box (only what is committed: untracked files such as `.env` stay on your Mac). A folder that holds repositories one level down gets all of them. Any other folder gets an empty box.
+- **Open chat** opens OpenCode in your browser, already logged in.
+- **Start and Stop** in the list. A stopped box keeps its files and chats.
+- **Lock** (or quitting the app) stops every box and forgets the keys until the next unlock.
 
-Bitwarden has two separate steps:
+### Getting the agent's work out
 
-- **Login** proves who you are and downloads the vault to `~/Library/Application Support/Bitwarden CLI/`, still encrypted. The API key is enough for this, and it lasts until `bw logout`.
-- **Unlock** decrypts the vault. That needs your **master password**: the one you type to open your Bitwarden vault in the browser or app. The API key cannot do this, by design, so the API key in the Keychain is not a copy of your secrets.
+The agent commits in its box. Three ways to get the commits, from most to least control:
 
-So a master password prompt appears whenever something needs a secret and the vault is locked. `bw unlock` returns a session key; whoever holds it can read the vault until `bw lock` or until the shell that holds it closes.
+1. **Fetch** (Work tab, or `sandcastle fetch`): the agent's branches appear in your repo as `sandcastle/<branch>`. Nothing is checked out or merged; review them like a pull request from a stranger, then merge with Git as usual.
+2. **Let it push** (box Settings, "When the agent pushes"): `git push` in the box sends the branch name to your Mac, which pushes it to your remote as `sandcastle/<branch>` with your own Git setup. The agent cannot touch `main` or any other branch. Choose from safest to least safe: never, ask me each time (default), publish at once but hold back changes to CI and rewritten history, or publish everything.
+3. **Let GitHub merge** (box Settings, "After publishing"): after each publish your Mac opens a pull request and either lets GitHub merge it once the required checks pass, or merges it at once. Needs the GitHub CLI logged in (`brew install gh`, `gh auth login`). Either way the agent's code reaches your default branch without your review; use it for repositories where that is fine.
 
-How often you type it:
+Once a branch is on your remote, CI that runs on pushes runs the agent's code with the secrets those workflows have. sandcastle holds back pushes that change CI configuration (except at the least safe level), but it cannot tell what your existing workflows run.
 
-- Default: once per command that needs secrets, for example once per `sandcastle up`. The session key lives only in that process.
-- Once per terminal: `export BW_SESSION="$(bw unlock --raw)"`. Everything started from that terminal can then read the vault without asking. Convenient, but that includes any other program you run there.
-- Never: possible only by storing the master password itself (Keychain plus `bw unlock --passwordenv`). Not recommended and not used here: it puts the key to the whole vault on disk, which the design avoids.
+### Hosts a box may reach
 
-What sandcastle does instead (v0.4.2): it keeps the LLM keys it read, not the master password, in the macOS Keychain (service "sandcastle key cache", one item per reference). The next `up` or unlock takes them from there and needs neither `bw` nor the master password. Bitwarden stays the source: a key is read from the vault when the Keychain has none, and a key the gateway refuses (401 or 403) is removed from the Keychain, so the next start reads the current one. `sandcastle forget-keys`, or Remove saved keys in the app's settings, removes them all. The Keychain lets the program that stored a key read it silently; the other one (the CLI reading what the app stored, or the reverse) gets macOS's "allow access" question once. `SANDCASTLE_NO_KEYCHAIN=1` turns the cache off for one command.
+Settings, Network lists the hosts every box may reach (by default the npm registry and GitHub). A box's own Settings tab adds hosts for that box only. Each host is a way out for your code, so add only what the agent needs.
 
-## Put the LiteLLM key into Bitwarden
+- `example.org` means port 443; `example.org:8443` allows that port.
+- The box reaches hosts through an encrypted tunnel only: plain `http://` is not supported.
+- Hosts on your own network (a Raspberry Pi on your LAN or tailnet) go in the separate "own network" list. Every other entry must resolve to a public address, so a box cannot reach your network through a name.
 
-1. In LiteLLM, create a virtual key for sandcastle with all three limits, so a leaked key stays cheap:
-   - a monthly budget,
-   - a model allowlist,
-   - an expiry date.
-2. In Bitwarden, create an item of type **Login** (for example "sandcastle LiteLLM") and put the key into the **password** field and the gateway URL into the **website** field. Leave the username empty. Not a secure note: the password field is masked in the apps and is what `bw get password` and the `bitwarden://<item-id>/password` reference read.
-3. Note the item ID:
+The Work tab shows the hosts a box was recently refused, so you can see what it tried. The full log is `~/Library/Application Support/sandcastle/boxes/<box>/relay.log`.
 
-   ```
-   export BW_SESSION="$(bw unlock --raw)"
-   bw list items --search "sandcastle LiteLLM" | python3 -c 'import json,sys; [print(i["id"], i["name"]) for i in json.load(sys.stdin)]'
-   ```
+### Claude Code boxes
 
-The config will reference the key as `bitwarden://<item-id>/password`. Never commit the item ID, the key or the LiteLLM hostname; the repo uses the placeholders `<item-id>` and `<litellm-host>`.
+A box can run Claude Code with your Claude Pro or Max subscription instead of OpenCode. In the app: `+`, then "Claude (subscription)". You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. It runs in Claude Code's auto mode: lower-risk actions are approved by Claude Code, the rest blocked; bypass mode is off.
 
-To use the key in one command without it touching disk or shell history:
-
-```
-LITELLM_KEY="$(bw get password <item-id>)" some-command
-```
-
-## OpenCode version
-
-OpenCode is pinned to an exact version and taken from the GitHub release, not from npm: **v2.2.7** (https://github.com/anomalyco/opencode/releases/tag/v2.2.7).
-
-- OpenCode 2.x is not published to npm. `opencode-ai` on npm stops at 1.19.5, and GitHub still marks v1.19.5 as "latest".
-- The image build downloads `opencode-linux-arm64.tar.gz` and fails unless its SHA-256 matches the pinned value from the release's `SHA256SUMS` file. See `spike/Containerfile`.
-- To move to another release, change `OPENCODE_VERSION` and `OPENCODE_SHA256` together and re-run the spike. Do not go below 2.2.6 (it added origin checks on the server API).
-
-## Install with Homebrew
-
-```
-brew install cburkhal/tap/sandcastle
-```
-
-This builds the command-line tool from the latest release tag and installs the Bitwarden CLI with it. Apple `container` is still the separate installer above. Then continue with `sandcastle init` below, without the `./target/release/` prefix.
-
-## Build and use
-
-To build from a checkout instead, run these in the repository root:
-
-```
-cargo build --release
-./target/release/sandcastle init
-```
-
-`init` writes `~/.config/sandcastle/config.toml`, adds one line (`anchor "sandcastle/*"`) to `/etc/pf.conf` and builds the box image. It asks for your macOS password for the `/etc/pf.conf` change and keeps a backup next to it. If the line is missing later (a macOS update can remove it), `up` and unlocking in the app add it again under the admin prompt they ask for anyway.
-
-Edit `~/.config/sandcastle/config.toml`:
-
-```toml
-[vendors.work]
-base_url = "https://<litellm-host>"
-api_key  = "bitwarden://<item name or id>/password"
-```
-
-Each `[vendors.<name>]` is one OpenAI-compatible gateway (LiteLLM, Requesty, ...). Add several if you like; each box uses one. With more than one, choose it once with `sandcastle up --vendor <name>`; the box remembers it. A config with the older single `[llm]` section still works and counts as the vendor `default`.
-
-Then, in any Git repository (use the full path to the binary, or put it on your `PATH`):
-
-```
-sandcastle up
-```
-
-`up` asks for up to two passwords at the start and says which is which:
-
-- your **macOS login password** or Touch ID (sudo), to load the firewall rules for the box. Not when the firewall service is on (the app's settings, once),
-- your **Bitwarden master password**, to read the key. Not when the key is already in the macOS Keychain from an earlier start.
-
-After that nothing prompts. It checks the gateway and the key, starts the box and the relay, and opens the browser on a one-time login link. OpenCode offers only the models your gateway lists; its built-in providers are switched off. Ctrl-C stops the box and removes the firewall rules.
-
-```
-sandcastle up --no-browser            # print the login link instead of opening it
-sandcastle ls                         # boxes, status, address
-sandcastle down                       # stop the box from another terminal; volumes are kept
-sandcastle reset                      # delete the box with its network and volumes
-sandcastle doctor                     # check config, image and the pf anchor line
-sandcastle forget-keys                # remove the keys kept in the macOS Keychain
-```
-
-### The app (early)
-
-A window on top of the same code as the CLI: unlock once, then start, stop, open the chat and fetch for any number of repositories. Quitting or "Lock and stop all" stops every box, drops the secrets and removes the firewall rules.
-
-```
-cargo run -p sandcastle-ui                # run it from the source tree
-packaging/bundle.sh                       # build sandcastle.app with the CLI inside
-```
-
-- Until everything is in place, the app shows a setup list instead of the unlock form: Apple `container` and the Bitwarden CLI installed, the CLI logged in, the config file, the firewall line in `/etc/pf.conf`, the box image, and the LLM gateway. Each step says what was found and how to fix it. For Apple `container`, Download and install fetches Apple's signed installer for the tested version (the link and its SHA-256 are shown, so you can check them), verifies the checksum and opens macOS Installer. Other tools come as a command with Copy and Copy and open Terminal. Logging the Bitwarden CLI in happens in the app: pick bitwarden.com, bitwarden.eu or a self-hosted server, then email and master password, and a two-step code if asked. Bitwarden's new-device verification code can only be typed into `bw` in a terminal: run `bw login` there (the app has already set the server) and click Check again. The rest of `init` happens in the app: the box image builds by itself in the background once Apple `container` is installed (no password needed), and a missing firewall line is added when you unlock, under the same Touch ID or password prompt. The default config (no secrets) is written when there is none. So the app needs no terminal apart from installing `bw`, and `bw login` when Bitwarden asks for a new-device code.
-- Settings (the gear button): the vendors (each a gateway URL and a key reference; add, edit, remove), the hosts boxes may reach, and CPU and memory per box. Saving changes only those values in `~/.config/sandcastle/config.toml`; comments and other lines stay. The key must be a reference such as `bitwarden://<item>/password`, never the key itself. A newly added host is flagged before you save: every box can send data to it. Changes apply to boxes started after saving; a new or changed vendor at the next unlock, or after Retry.
-- Each box has its own vendor and its own extra hosts, in its detail pane. A new box asks for its vendor when there are several. The vendor can be changed while the box is stopped; extra hosts add to the list in Settings, only for that box, from its next start.
-- Unlocking reads every vendor's key. If one fails, the window lists it with the reason: Continue works without it (boxes that use it cannot start), Retry reads the vendors and keys again after you fix the reference. Retry asks for the master password again.
-- Unlocking asks for the Bitwarden master password in the app's own field, because the Bitwarden CLI can only prompt on a terminal, and only when a key is not in the macOS Keychain yet (see "Login, unlock and the master password"). The app hands it to `bw unlock` once and does not keep it. The Bitwarden CLI must already be logged in (in the app's setup list, with `bw login`, or with the API key in the Keychain). A key the gateway refuses when a box starts is removed from the Keychain and the vendor shows up with Retry, which reads it from the vault.
-- Firewall service (Settings, Unlocking, Turn on): registers sandcastle's firewall part with macOS, which asks you to allow it in System Settings, General, Login Items & Extensions. macOS then runs it as root (`Contents/MacOS/sandcastle firewall-service`, log in `/var/log/sandcastle-firewall.log`), and unlocking and `up` need no admin prompt. Only admin users of the Mac can talk to it, and it takes only a box's addresses and ports, never firewall rules: it writes the rules itself, the same ones as before, so it can confine a box and nothing else. It also adds a missing line to `/etc/pf.conf` and links `/usr/local/bin/sandcastle`. Turn off removes it. Needs a signed release of the app.
-- Without the service, `sudo` asks through Touch ID if you enabled it, otherwise through a macOS password dialog.
-- The first unlock also links `/usr/local/bin/sandcastle` to the command-line tool inside the app, under the same prompt, so `sandcastle` works in Terminal after a `.dmg` install. It leaves a `sandcastle` from somewhere else (such as the Homebrew formula) alone, and fixes the link when the app has moved.
-- The chat opens in your default browser, as with the CLI.
-- `packaging/bundle.sh` needs the Tauri bundler: `cargo install tauri-cli --version "^2" --locked` (the release workflow downloads the prebuilt binary instead). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set (see `packaging/RELEASE.md`); otherwise open it with right-click > Open.
-- Planned install of the app, once signed releases exist: `brew install --cask cburkhal/tap/sandcastle` (template in `packaging/homebrew/`).
-
-### Claude Code boxes (your Claude subscription)
-
-A box can run Claude Code instead of OpenCode, with your Claude Pro or Max subscription. You talk to it from the Claude app or claude.ai/code through Remote Control; there is no chat page on the Mac. Sessions run in Claude Code's auto mode: it approves lower-risk actions itself and blocks the rest; bypass mode is off.
-
-```
-sandcastle up --agent claude-code          # first start builds its image (a few minutes)
-sandcastle claude-login                    # in another terminal, once per box
-sandcastle claude                          # optional: Claude Code on this terminal, in the box
-```
-
-In the app: `+`, then "Claude (subscription)". The box shows "Log in to Claude"; the button opens a Terminal window with the login, and the box pane shows the steps and which one you are at:
+The first start shows **Log in to Claude**, which opens Terminal:
 
 1. Sign in with your subscription (open the link, paste the code back).
 2. Remote Control starts once: answer `y` to trust the folder and `y` to enable it.
-3. When it shows its link, press Ctrl-C. The box then starts Remote Control by itself; close the window.
+3. When it shows its link, press Ctrl-C and close the window. The box starts Remote Control by itself from now on.
 
-"Open in Claude app" opens the box's session; it is listed under the folder name.
+**Open in Claude app** goes to the box's session; it is listed under the folder name.
 
-What is different from an OpenCode box:
+Unlike every other secret in sandcastle, this login lives in the box (Remote Control accepts no other kind), until you delete the box. If it leaked, someone could use your subscription until you revoke it in your Claude account settings. Keep two-step login on your Claude account. The box may also reach `api.anthropic.com` and `platform.claude.com`; your claude.ai connectors stay blocked. A box keeps its agent: to switch, delete it and add the folder again.
 
-- The login stays in the box's home volume, so it is not needed again after a restart. It is gone after delete or `reset`. It is a full login: if it leaked, someone could use your subscription until you revoke it in your Claude account settings. Keep two-step login on your Claude account: whoever controls the account can drive the box.
-- The box may also reach `api.anthropic.com` and `platform.claude.com`. Your claude.ai connectors (`mcp-proxy.anthropic.com`) stay blocked.
-- A box keeps its agent. To switch, delete the box and start it again.
-- Claude Code is pinned and updates only with sandcastle.
+## The command line
 
-### Getting the agent's work
+The app installs `sandcastle` in Terminal. It does everything the app does, one box per terminal:
 
-The agent never writes to your repo. It works on its own clone inside the box, made from your repo's committed history; untracked files such as `.env` stay on your Mac. While the box is running, from another terminal in the repo:
-
-```
-sandcastle fetch                      # the agent's branches appear as sandcastle/<branch>
-git log -p HEAD..sandcastle/<branch>  # review
-git merge sandcastle/<branch>         # take the changes
+```bash
+sandcastle up            # in a repository: unlock, start its box, open the chat; Ctrl-C stops it
 ```
 
-`fetch` checks nothing out and merges nothing. Review before you merge: treat the commits like a pull request from a stranger. Work the agent has not committed stays in the box. New commits of yours reach the box at the next `up`, or when the agent runs `git fetch origin`.
+| Command | What it does |
+| --- | --- |
+| `sandcastle up [path] [--vendor name] [--agent claude-code]` | Start the box for a folder (the current one by default) and keep it running until Ctrl-C |
+| `sandcastle down [path]` | Stop a box from another terminal; its files stay |
+| `sandcastle ls` | All boxes and their state |
+| `sandcastle fetch` | The agent's branches as `sandcastle/<branch>` in your repo |
+| `sandcastle push [branch] [--review\|--deny] [--repo name]` | What the agent asked to publish; review, publish or drop it |
+| `sandcastle push-mode [off\|ask\|always\|all]` | What `git push` in the box leads to |
+| `sandcastle merge [off\|checks\|always]` | What follows a publish |
+| `sandcastle hosts [add\|remove <host>...] [--private]` | The box's extra hosts |
+| `sandcastle key set <vendor> [--url u]` / `key remove <vendor>` | A vendor's key in the macOS Keychain (asked for without echo, or read from a pipe) |
+| `sandcastle claude-login` / `sandcastle claude` | Log a Claude Code box in; Claude Code on this terminal, inside the box |
+| `sandcastle doctor` | Check the setup |
+| `sandcastle reset [path]` | Delete a box with its files; your folder stays |
 
-`up` refuses a repo whose `.git/config` contains a token in a remote URL, because the box can read that file.
+Commands that act on a box find it from the current folder; `--path` names another. `up --no-firewall` starts without the firewall rules, for testing only: the box can then reach services on your Mac.
 
-### Hosts for one box
+## Keys in Bitwarden
 
-Every box may reach the hosts in `[egress] allow`. A box can get more, only for itself, from its next start:
+If you keep secrets in Bitwarden, a vendor's key can stay there. Settings, Vendors, "Key kept in: Bitwarden" takes a reference such as `bitwarden://<item name>/password` instead of the key (field `password`, `username`, `uri` or `notes`). Settings, Key storage makes Bitwarden the default for new vendors.
 
-```
-sandcastle hosts                      # both lists
-sandcastle hosts add pypi.org files.pythonhosted.org
-sandcastle hosts remove pypi.org
-sandcastle hosts add api.example.org:8843   # a port other than 443
-```
+This needs the Bitwarden CLI (`brew install bitwarden-cli`). The setup list then also checks that it is logged in, and can log it in for you (bitwarden.com, bitwarden.eu or your own server, with a two-step code if asked). A new-device verification code can only be typed into `bw` in Terminal: run `bw login` there and click Check again.
 
-Each added host is a way out for data from that box. An entry without a port means 443; `host:port` allows that one port (v0.4.2), here and in `[egress] allow`. The box reaches every entry through the relay as an opaque tunnel, so the service must speak HTTPS (or another protocol over TLS) for the traffic to be encrypted; plain `http://` is not proxied.
+Unlocking needs your Bitwarden master password only when a key is not in the macOS Keychain yet: sandcastle keeps a copy of each key it read (Keychain service "sandcastle key cache"), never the master password. Bitwarden stays the source: a key the gateway refuses is dropped from the Keychain and read from the vault again. Settings, Unlocking, Remove saved keys (or `sandcastle forget-keys`) removes the copies.
 
-Hosts on your own network, such as a Raspberry Pi on your LAN or tailnet, need the private list. Every other entry must resolve to a public address, so a box cannot reach your network through a name. Entries on the private list may resolve to LAN or Tailscale addresses (never to the Mac itself):
+In the config file a vendor then looks like this:
 
-```
-sandcastle hosts add --private pi.<tailnet>.ts.net:8443   # this box
-```
-
-For every box, add them in Settings under "Hosts on your own network", or as `private = [...]` under `[egress]` in the config. The agent can then reach those devices and send data to them.
-
-### Letting the agent push
-
-The agent can also run `git push origin <branch>` in the box. The box has no credentials and pushes nothing itself: the request goes to your Mac, which fetches the branch and pushes it with your own Git setup, always as `sandcastle/<branch>` on your remote. The agent cannot touch `main` or any other branch, and cannot delete.
-
-What a push leads to is set per box, on your Mac:
-
-```
-sandcastle push-mode            # show it
-sandcastle push-mode ask        # default: every push waits for you
-sandcastle push-mode always     # published at once; CI changes and rewrites still wait for you
-sandcastle push-mode all        # everything published at once, nothing held back
-sandcastle push-mode off        # refused; you use `sandcastle fetch`
+```toml
+[vendors.work]
+base_url = "https://<gateway-host>"
+api_key  = "bitwarden://<item name>/password"
 ```
 
-With `ask`, look at what waits and decide:
+A Login item works well: the key in the password field, the gateway URL in the website field (`base_url = "bitwarden://<item name>/uri"`).
 
+## Admin prompts
+
+The firewall rules that confine each box need root. Two ways:
+
+- **Firewall service** (Settings, Unlocking, Turn on, then allow it in System Settings, General, Login Items & Extensions): macOS runs sandcastle's firewall part as root, and nothing asks again. Only admin users of the Mac can talk to it, and it takes only a box's addresses, never rules: it writes the rules itself, so it can confine a box and nothing else. Log: `/var/log/sandcastle-firewall.log`.
+- **Otherwise** unlocking and `sandcastle up` ask once through `sudo`. To make that a fingerprint, enable Touch ID for `sudo` (applies to every terminal on the Mac):
+
+  ```bash
+  sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
+  ```
+
+  Undo with `sudo rm /etc/pam.d/sudo_local`.
+
+The first unlock also adds one line, `anchor "sandcastle/*"`, to `/etc/pf.conf` (a place for the rules; it allows or blocks nothing by itself) and links `/usr/local/bin/sandcastle` to the tool inside the app.
+
+## What stays on your Mac, and removing it
+
+- Config: `~/.config/sandcastle/config.toml` (no secrets).
+- State and logs: `~/Library/Application Support/sandcastle/`.
+- Keys: Keychain services "sandcastle keys" and "sandcastle key cache".
+- In `container`: the box images (`sandcastle-opencode`, `sandcastle-claude-code`), and per box one network and two volumes.
+- The line in `/etc/pf.conf` (backup in `/etc/pf.conf.sandcastle-backup`) and the link `/usr/local/bin/sandcastle`.
+
+To remove everything: delete each box in the app (or `sandcastle reset`), run `sandcastle key remove <vendor>` for each vendor and `sandcastle forget-keys`, turn off the firewall service, then `brew uninstall --zap --cask sandcastle` (or move the app to the Bin). Remove the `/etc/pf.conf` line and the link by hand.
+
+## Development
+
+```bash
+cargo build --release                 # the command-line tool
+cargo run -p sandcastle-ui            # the app, from the source tree
+packaging/bundle.sh                   # sandcastle.app with the tool inside
 ```
-sandcastle push                       # what the agent asked to publish
-sandcastle push <branch> --review     # commits and a diffstat, nothing is published
-sandcastle push <branch>              # publish it
-sandcastle push <branch> --deny       # drop the request
-```
 
-The app has the same in a box's detail pane. `sandcastle push <branch>` also works without a request from the agent.
+- `packaging/bundle.sh` needs the Tauri bundler (`cargo install tauri-cli --version "^2" --locked`). A local build is signed only when `APPLE_SIGNING_IDENTITY` is set; see [packaging/RELEASE.md](packaging/RELEASE.md) for releases.
+- Start a locally built app with `open`, not from a shell: an app started from Finder gets a different `PATH`.
+- `sandcastle-ui --no-firewall` runs the app without root and without firewall rules.
+- Without the app, `sandcastle init` writes the config, builds the image and adds the `/etc/pf.conf` line.
 
-Be careful with `always`: once a branch is on your remote, CI that runs on pushes runs the agent's code with the secrets its workflows have. Pushes that change CI configuration (`.github`, `.gitlab-ci.yml` and similar) still wait for you, but sandcastle cannot tell what your existing workflows execute. Without merging (below), no pull request is opened for you; the output of a push usually has the link.
+### Pins
 
-`sandcastle/<branch>` belongs to the box: when the agent rebases, the next push replaces it, but only if nobody else pushed to it since (`--force-with-lease`). The review says how many published commits a rewrite drops, and `always` waits for you on every rewrite. In the box, `sandcastle-fetch` makes your Mac fetch your remote (read-only, at most every 30 seconds); the agent sees it as `upstream/<branch>`. A failed push tells the agent Git's error, without credentials.
+- Apple `container`: tested with 1.7.1. Its flags change between releases; after an update, run the end-to-end check.
+- OpenCode: v2.2.7 from the GitHub release (2.x is not on npm), checked against its SHA-256 at image build. Change `OPENCODE_VERSION` and `OPENCODE_SHA256` together; do not go below 2.2.6.
+- Claude Code: an exact npm version, installed from a lock file with integrity hashes.
 
-### Merging the agent's work
+### End-to-end check
 
-With `always`, the least manual way is to let GitHub merge:
-
-```
-sandcastle merge checks   # pull request, merged by GitHub once the required checks pass
-sandcastle merge always   # pull request, merged at once
-sandcastle merge off      # default: the branch stays as sandcastle/<branch>
-```
-
-After each publish your Mac opens a pull request from `sandcastle/<branch>` to the default branch (or reuses the open one). It needs the GitHub CLI logged in on your Mac (`brew install gh`, `gh auth login`). With `checks` it turns on GitHub's auto-merge; that needs "Allow auto-merge" in the repository's settings and required status checks on the default branch, which private repositories on GitHub Free cannot have. Without them the pull request waits for you. With `always` it merges at once, checks or not, also on GitHub Free. Setting a mode tells you whether it can work for each repository. Either way the agent's code reaches your default branch without your review. The app has these under "After publishing", listed from safest to least safe.
-
-A box does not need a Git repository. In a folder that is not inside one, `up` starts a box with an empty workspace; nothing from the folder is in it. The agent can create a repository there or clone a public one. To get its commits out, run `git init` in the folder on your Mac, then `sandcastle fetch`.
-
-A folder that holds repositories one level down, for example `code/lowtide` with `seashells-stack` and `seashells-test` in it, gets all of them in one box: the agent sees `seashells-stack/` and `seashells-test/`, each its own clone. `sandcastle fetch` brings the commits into each of them. Push requests name the repository (`seashells-test: fix-login`); publish with `sandcastle push fix-login --repo seashells-test`, or run `sandcastle push fix-login` inside that repository. Deeper repositories, hidden folders and links are not included.
-
-While a box runs, hosts it tried to reach but was refused are printed once in the `up` terminal. The full relay log is `~/Library/Application Support/sandcastle/boxes/<box>/relay.log`.
-
-`up --no-firewall` starts without root and without firewall rules. The box can then reach other services on your Mac; use it for testing only.
-
-What exists on the Mac afterwards: the config file, state under `~/Library/Application Support/sandcastle/`, the image `sandcastle-opencode:<version>`, and per repo one network and two volumes named after the box. `reset` removes the per-repo parts.
-
-## End-to-end check
-
-```
+```bash
 e2e/run.sh              # no root, no prompts
-e2e/run.sh --firewall   # also checks the pf rules; asks for sudo once
+e2e/run.sh --firewall   # also checks the firewall rules
+e2e/unlock-check.sh     # the firewall service and the Keychain, on a Mac with the app installed
 ```
 
-It builds the checkout with `cargo`. Without Rust it checks the CLI of the installed app (`/Applications/sandcastle.app`), or any binary given as `SANDCASTLE_BIN=/path/to/sandcastle e2e/run.sh`; the script still needs this checkout for its fake gateway.
+`e2e/run.sh` drives the real binary with its own home folder, a fake gateway and a key from an environment variable, so your config, boxes and keys are not touched. It checks what the design promises from outside: the chat login and its Host and Origin checks, the hardened box, the clone without untracked files, the allowlist, the key swap, fetch and push, plain folders and folders of repositories, and that stop and reset leave nothing behind. It needs the box image and internet access. Without Rust it checks the installed app's tool, or `SANDCASTLE_BIN=/path/to/sandcastle`. Run it before every release and after every update of `container` or OpenCode.
 
-It builds the binary, starts a box for a throwaway repo and checks from outside what the design promises: the UI login and its Host and Origin checks, the hardened box, the clone without untracked files, the egress allowlist, the key swap in the LLM relay, `fetch` and push, a plain folder and a folder of repositories, and that stop and `reset` leave nothing behind. It runs with its own home folder, a local fake gateway and a key from an environment variable, so your config, boxes and vault are not touched. It needs the box image (`sandcastle init`) and internet access for the npm check. Run it after every update of `container` or OpenCode.
+### The spike
 
-## Running the spike
-
-The spike checks the assumptions the design rests on. See [spike/NOTES.md](spike/NOTES.md) for what each script tests, how to run it and the results so far.
-
-Extra requirement for the spike only: `brew install tinyproxy` (items 3 and 6). Remove it afterwards with `brew uninstall tinyproxy`.
-
-Item 9 loads pf rules with `sudo` into the anchor `com.apple/sandcastle-spike` and removes them on exit. It does not edit `/etc/pf.conf`.
+The shell spike in [spike/](spike/NOTES.md) checked the assumptions the design rests on before any Rust was written. It needs `brew install tinyproxy` for items 3 and 6, and loads its own pf rules into `com.apple/sandcastle-spike` without editing `/etc/pf.conf`.

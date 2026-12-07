@@ -6,7 +6,7 @@ Context for Claude Code working in this repo. Read this file fully before making
 - Design doc (source of the decisions below): https://claude.ai/artifact/Fede71J8PTPMntET8ztjJs
 - This file is newer than the design doc where they differ (clone-and-fetch instead of a read-write repo mount, OpenCode 2.x, pf rule, order of `up`).
 - Host setup (installing Apple `container` and the Bitwarden CLI, storing the LiteLLM key): see `README.md`.
-- Status as of 2026-12-07: **v0.5** (branch `v05`, on top of `v044`, not merged): keys only in the macOS Keychain as the default, Bitwarden optional (2.4); asking before unsaved edits are left, and errors that name their box (12). Still to do: documentation and UX pass. **v0.4.4** (merged, tested by the owner, tag next): rebased branches replace `sandcastle/<branch>` under a lease, `sandcastle-fetch` in the box, Git's errors reach the agent, push and merge choices from safest to least safe, pull requests with GitHub auto-merge or merged at once (2.5), a new app layout with background box starts, and box starts read the current config (12). **v0.4.3** (tagged): a private network list for hosts on the owner's LAN or tailnet (2.2). v0.4.2 (released): ports in the allowlist, and unlocking without prompts: LLM keys cached in the macOS Keychain (2.4) and a root firewall service registered by the app (2.6). v0.4.1: a folder of repos in one box (2.5). v0.4.0: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
+- Status as of 2026-12-07: **v0.5** (branch `v05`, version 0.5.0, not merged): keys only in the macOS Keychain as the default, Bitwarden optional (2.4); asking before unsaved edits are left, and errors that name their box (12); README rewritten for a first-time user. UX pass in progress. **v0.4.4** (released, in the Homebrew tap): rebased branches replace `sandcastle/<branch>` under a lease, `sandcastle-fetch` in the box, Git's errors reach the agent, push and merge choices from safest to least safe, pull requests with GitHub auto-merge or merged at once (2.5), a new app layout with background box starts, and box starts read the current config (12). **v0.4.3** (released): a private network list for hosts on the owner's LAN or tailnet (2.2). v0.4.2 (released): ports in the allowlist, and unlocking without prompts: LLM keys cached in the macOS Keychain (2.4) and a root firewall service registered by the app (2.6). v0.4.1: a folder of repos in one box (2.5). v0.4.0: setup in the app, several vendors, Claude Code boxes with the owner's subscription (2.7). Before that, v0.3.0: `git push` in the box, done by the Mac (2.5), and the signed app. Design verified by a shell spike (`spike/NOTES.md`); all four build steps are written and run (box, relay, Bitwarden, pf, `fetch`); `e2e/run.sh` checks the real binary end to end. See "Current status and next steps".
 
 ---
 
@@ -14,13 +14,13 @@ Context for Claude Code working in this repo. Read this file fully before making
 
 sandcastle runs one OpenCode instance per Git repo inside its own Apple `container` VM on macOS. The user chats with it in a browser on the Mac. The LLM key and Git credentials never enter the VM. All outbound traffic leaves through a small host-side relay that is part of the sandcastle CLI.
 
-Owner: a single user on one Mac (Apple silicon, macOS 27). Self-hosted, personal use. Not a multi-user or team product (yet).
+Owner: a single user on one Mac (Apple silicon, macOS 27). Self-hosted, personal use. Each install serves one person on one Mac; since v0.5 that person need not be the owner (Keychain keys by default, no Bitwarden needed, docs for a first-time user). Not a multi-user or team product.
 
 ### Goals
 
 - OpenCode runs with full autonomy (`"permission": {"*": "allow"}`). Safety comes from the box, not from permission prompts.
-- Chat in the browser via OpenCode's web UI (`opencode serve`). **Frictionless:** `sandcastle up` asks for what it needs once at the start (Bitwarden master password, `sudo`), then opens the browser already logged in. Nothing prompts after that.
-- Secrets live in Bitwarden. The LLM keys read from it are cached in the macOS Keychain (v0.4.2, 2.4); never written to plain files, never mounted into the VM, never committed.
+- Chat in the browser via OpenCode's web UI (`opencode serve`). **Frictionless:** `sandcastle up` asks for what it needs once at the start (`sudo` unless the firewall service is on, the Bitwarden master password only for Bitwarden keys not cached yet), then opens the browser already logged in. Nothing prompts after that.
+- Keys live in the macOS Keychain (default since v0.5) or in Bitwarden, whose values are cached in the Keychain (v0.4.2, 2.4); never written to plain files, never mounted into the VM, never committed.
 - Reset is one command and leaves nothing on macOS except repo changes the user keeps.
 - A small Rust CLI owns the whole lifecycle, built from replaceable modules, so a UI can sit on top later.
 
@@ -63,7 +63,7 @@ macOS host                                   Apple container VM (one per repo)
 |   Egress proxy: CONNECT allow  |           | home volume (sessions, caches)   |
 |   logs every blocked host      |           +----------------------------------+
 |        ^ key, in memory        |
-| Bitwarden CLI (secrets module) |
+| Keychain / Bitwarden (secrets)  |
 +---|----------------|-----------+
     | HTTPS + real key           | CONNECT (allowlist only)
     v                            v
@@ -123,12 +123,14 @@ Why the login stays (even though "all is local"): an unauthenticated OpenCode se
 
 ### 2.4 Secrets flow
 
+Since v0.5 a vendor's key is by default a `keychain://` reference, read straight from the macOS Keychain without any prompt (see "Key stores" below). Steps 1 and 2 describe keys in Bitwarden.
+
 1. `sandcastle up` checks `bw status`. If not logged in, it logs in: with the API key from the macOS Keychain entries `bitwarden-client-id` and `bitwarden-client-secret` if they exist (see `README.md`), otherwise interactively. If locked, it runs `bw unlock` interactively and keeps `BW_SESSION` in memory for that one command only. After unlocking it runs `bw sync`: `bw` downloads the vault only at login, so items added later were not found (2026-12-06). Offline, the last copy is used.
 2. Resolves every reference in the config (`bitwarden://<item>/<field>` with field `password`, `username`, `uri` or `notes`; `env://NAME` for an environment variable) and hands the values to the relay in memory. Each vendor's `api_key` must be a reference; `base_url` may be one. Every vendor is read at unlock (2026-12-06): a vendor whose key cannot be read is listed with the reason and does not stop the session, only boxes that use it. `Session::reload_vendors` reads the vendors and keys again (Retry in the app), with the master password again. Only a failed unlock is fatal. In the owner's vault the item is a Login with the gateway URL in the website field and the key in the password field.
 3. The box gets only a dummy key and the relay's address.
 4. `sandcastle down` stops the relay; the key is gone from memory.
 
-**Keychain cache (v0.4.2, owner decision 2026-12-07):** every value read from the store (`bitwarden://` references only, never `env://`) is also kept in the login Keychain, service `sandcastle key cache`, account the reference (`secrets::KeyCache`, `src/secrets/keychain.rs`, written with the Security framework so the value never appears in a command line). A session takes values from there and unlocks the store only for references the cache lacks (`Resolver::needs_store`, `session::needs_store_password` checks attributes only, so it never makes macOS ask). Bitwarden stays the source: when the gateway answers 401 or 403 to `/v1/models` at box start (`relay::llm::KeyRefused`), `Session::key_refused` forgets the vendor's cached values and marks it failed, so Retry or the next session reads the vault. Mid-run refusals are only logged. No Keychain-only keys (owner answer 33). `sandcastle forget-keys` and Remove saved keys in the app remove them all (owner answer 34); Settings shows how many are saved (`KeyCache::count`, attributes only). The Keychain lets the writing program read silently; the CLI reading what the app wrote (or the reverse) gets macOS's allow-access question once. Rationale: the Mac is trusted (out of scope: malware on the Mac), like Git credentials in the Keychain; a key there is budget-capped and the master password, which opens the whole vault, is still never stored. Verified on the Mac (owner, 2026-12-07, `e2e/unlock-check.sh`): keys cached per vendor, boxes started from the CLI without a prompt, Remove saved keys.
+**Keychain cache (v0.4.2, owner decision 2026-12-07):** every value read from the store (`bitwarden://` references only, never `env://`) is also kept in the login Keychain, service `sandcastle key cache`, account the reference (`secrets::KeyCache`, `src/secrets/keychain.rs`, written with the Security framework so the value never appears in a command line). A session takes values from there and unlocks the store only for references the cache lacks (`Resolver::needs_store`, `session::needs_store_password` checks attributes only, so it never makes macOS ask). Bitwarden stays the source: when the gateway answers 401 or 403 to `/v1/models` at box start (`relay::llm::KeyRefused`), `Session::key_refused` forgets the vendor's cached values and marks it failed, so Retry or the next session reads the vault. Mid-run refusals are only logged. No Keychain-only keys (owner answer 33; superseded in v0.5 by `keychain://`, see Key stores). `sandcastle forget-keys` and Remove saved keys in the app remove them all (owner answer 34); Settings shows how many are saved (`KeyCache::count`, attributes only). The Keychain lets the writing program read silently; the CLI reading what the app wrote (or the reverse) gets macOS's allow-access question once. Rationale: the Mac is trusted (out of scope: malware on the Mac), like Git credentials in the Keychain; a key there is budget-capped and the master password, which opens the whole vault, is still never stored. Verified on the Mac (owner, 2026-12-07, `e2e/unlock-check.sh`): keys cached per vendor, boxes started from the CLI without a prompt, Remove saved keys.
 
 **Key stores (v0.5, owner decisions 39, 43, 44 on 2026-12-07):** a reference names its store by scheme. `keychain://<name>` is a key that lives only in the login Keychain, service `sandcastle keys`, separate from the cache (Forget stored keys does not touch it); entered in Settings (pasted, sent once as `new_key`, never echoed or written to the config) or with `sandcastle key set <vendor> [--url]`. The resolver reads it directly, like `env://`, so it needs no store and no password. `[secrets] default = "keychain" | "bitwarden"` says where new vendors' keys go; an old `kind = "bitwarden"` reads as the default, a config without either gets the Keychain. Each vendor can use another store than the default. The store's setup steps (Bitwarden CLI installed and logged in) appear only when the config uses it (`Config::uses_store`). A list of stores by scheme is not built: with one external store, the resolver handles `keychain://` itself; a third store would add it.
 
@@ -220,7 +222,7 @@ Modularization rule set by the user (follow it strictly):
 
 | Module | Interface the core calls | v1 implementation | Open standard it leans on |
 | --- | --- | --- | --- |
-| Secrets | `resolve(reference) -> Secret` (read only) | Bitwarden via `bw` | Secret references as URIs in config, e.g. `bitwarden://<item-id>/password` (same idea as 1Password `op://`) |
+| Secrets | `resolve(reference) -> Secret` (read only) | macOS Keychain (`keychain://`, in the resolver), Bitwarden via `bw` | Secret references as URIs in config, e.g. `bitwarden://<item-id>/password` (same idea as 1Password `op://`) |
 | Agent | `image()`, `config(llm_endpoint, models)`, `web_ui()`, `login()`, `hosts()` | OpenCode, Claude Code | OpenAI-compatible endpoint; standard `HTTP_PROXY`/`HTTPS_PROXY`; image from a Containerfile (OCI) |
 | Sandbox runtime | `network_create`, `volume_create`, `run(BoxSpec)`, `exec`, `stop`, `remove`, `inspect` | Apple `container` CLI | OCI images; `BoxSpec` (image, mounts, env, network, limits) uses OCI runtime terms, not Apple-specific flags |
 
@@ -264,14 +266,11 @@ sandcastle/
 
 ```toml
 [secrets]
-kind = "bitwarden"
+default = "keychain"            # where new vendors' keys go; "bitwarden" for the vault
 
 [vendors.work]
 base_url = "https://<litellm-host>"
-api_key  = "bitwarden://<item-id>/password"
-
-[agent]
-kind    = "opencode"
+api_key  = "keychain://work"     # or "bitwarden://<item-id>/password"
 
 [runtime]
 kind = "apple-container"
@@ -311,7 +310,6 @@ In v1, `up` runs in the foreground: the relay lives as long as that terminal; Ct
 | `sandcastle forget-keys` | Removes the cached copies of vault keys from the macOS Keychain; the next start reads them from the vault |
 | `sandcastle key set <vendor> [--url u]` / `key remove <vendor>` | Keeps a vendor's key only in the macOS Keychain (`keychain://<vendor>`), asked for without echo or read from a pipe; adds the vendor with `--url` |
 | `sandcastle reset [path]` | Deletes box, network, home volume and workspace volume (warns about unfetched commits); host repo untouched |
-| `sandcastle log [path]` | Relay log: allowed/blocked hosts, LLM request count |
 
 `up`, in order:
 1. Resolve repo root; derive box name from path.
@@ -461,7 +459,7 @@ Do not silently decide these. Ask the owner, or implement the proposal and flag 
 
 ## 9. Current status and next steps
 
-**Status:** v0.4.4 merged after the owner's test of the build (see the status line at the top). v0.4.3 tagged (2026-12-07): the private network list. v0.4.2 released the same day: Keychain cache, firewall service and ports in the allowlist, verified on the Mac by the owner; v0.4.1 released. v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
+**Status:** v0.5 on branch `v05`: Keychain keys, the two UI changes from answers 67 and 68, version 0.5.0, the documentation pass (README rewritten for a first-time user) and the UX pass in progress. v0.4.4 released (see the status line at the top). v0.4.3 tagged (2026-12-07): the private network list. v0.4.2 released the same day: Keychain cache, firewall service and ports in the allowlist, verified on the Mac by the owner; v0.4.1 released. v0.1 notes follow. Design verified by the shell spike; build steps 1 to 4 are written and run; `e2e/run.sh` passes without the firewall, and the owner ran it with `--firewall` and Touch ID for `sudo` (2026-11-13, reported as passed). Work happened on the `spike` branch until v0.1; after that, branch from `main`.
 
 **Step 1: manual spike. Done on 2026-11-12**, results and evidence in `spike/NOTES.md`. All nine items ran with Apple `container` 1.7.1 and OpenCode 2.2.7:
 
@@ -541,7 +539,7 @@ A second front end in `ui/` (Tauri 2), on the same library as the CLI. UI draft:
 - **Settings (v0.4.0, owner decisions 2026-12-05):** the gear button opens a form for `[llm]` (URL and key reference), `[egress] allow` and `[limits]`. `config::save_settings` validates everything first (key must be a reference and is never echoed, exact host names only, with an optional `:port`, `https://` or `127.0.0.1` for the URL), drops a trailing `/v1` from the gateway URL (vendors document it with one; the relay adds `/v1/...` itself, and does the same for a URL written by hand, 2026-12-06), then edits the file with `toml_edit`: only changed values are written, comments and other lines stay, the result must parse, and it is written by rename. Hosts added in the form are flagged as a way out for data before saving. Editing the allowlist on the host is within the rule "allowlist changes come only from host config". A broken config file is not loaded into the form; the setup list offers Open config file for it.
 - **sudo -A (fixed in v0.4.0):** `-A` and `SUDO_ASKPASS` were appended after the program, so sudo passed `-A` to the helper as an argument and never used the askpass dialog. `firewall::sudo` now takes the askpass program and puts `-A` before the program.
 - **Box list:** each box has its own Start or Stop button in the list; the detail pane has none.
-- **Vendors (2026-12-06):** Settings edits the list of vendors (name, URL, key reference). `+` with several vendors opens a "New box" form to pick one; with one it starts at once. The detail pane shows the box's vendor (changeable while stopped, `set_box_vendor`) and its extra hosts (`set_box_hosts`, flagged when new, applied at the next start). After unlock, vendors whose key failed show in an amber block with Continue and Retry (`retry_vendors`, master password field). The CLI has `up --vendor` and `sandcastle hosts [add|remove <host>...]`.
+- **Vendors (2026-12-06):** Settings edits the list of vendors (name, URL, and the key: pasted into the Keychain, or a Bitwarden reference, v0.5). `+` with several vendors opens a "New box" form to pick one; with one it starts at once. The detail pane shows the box's vendor (changeable while stopped, `set_box_vendor`) and its extra hosts (`set_box_hosts`, flagged when new, applied at the next start). After unlock, vendors whose key failed show in an amber block with Continue and Retry (`retry_vendors`, master password field). The CLI has `up --vendor` and `sandcastle hosts [add|remove <host>...]`.
 - **Claude Code boxes (2026-12-06):** the New box form always opens (a vendor, or "Claude (subscription)"). A running Claude Code box that is not logged in shows "log in" in the list and an amber "Log in to Claude" button; it and "Claude in Terminal" write the CLI command to a `.command` file in the box's state folder and open it with Terminal (`box_terminal`), which runs it in a new window without Automation permission; the login needs a terminal. The New box form preselects the vendor named `default`, else the first. "Open in Claude app" opens the newest session or environment link Remote Control printed in the box output (`Agent::session_url`), else claude.ai/code. Remote Control draws its links as terminal hyperlinks (OSC 8), so `session_url` searches the raw output for `claude.ai/code/session_` and `?environment=`, not words. Session names start with the folder name (`CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX`, confirmed on the Mac); the environment keeps the host name, which is the box name. The link search is confirmed on the Mac (2026-12-06). While a box waits for its login, the detail pane lists the agent's login steps (done, current with what to do, later), polled with the status. The vendor part is hidden for these boxes. The login check is an exec in the box, repeated only until it succeeds once per run (`Inner::logged_in`).
 - **Design (2026-11-13, canvas: https://claude.ai/artifact/VQ8cAeHXA6UFCcWrYDoU2i):** colour says what kind of thing a block is, position says how urgent it is. Neutral: structure and settings (the selected option is inverted). Blue: primary action, running, progress. Amber: needs the owner's decision. Red: destructive and errors. The detail pane runs top to bottom: notices and errors, the box header, "Waiting for you" (the agent's push requests, each with Review, Publish and Drop), the agent's work, settings (the push mode as a three-part switch), delete (red outline at rest, filled on confirm). Unlock lists its three steps. The version is next to the name in the sidebar. Tokens are in `ui/web/style.css`, for light and dark.
 - **Icon (v0.4.0, owner choice 2026-12-06):** proposal A from the design canvas (castle in a glass box) on the app's own blue as a top-to-bottom gradient (`#2f63b4` to `#1a4386`). Source `ui/icons/icon.svg`; `icon.png` (512 px) and `icon.icns` (16 to 1024 px, PNG entries) are rendered from it.
