@@ -107,8 +107,8 @@ fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str)
         )));
     }
     // The repository decides which methods exist; sandcastle prefers one that
-    // keeps the agent's commits as they are.
-    let method = [("allow_merge_commit", "--merge"), ("allow_squash_merge", "--squash"), ("allow_rebase_merge", "--rebase")]
+    // gives the default branch one commit per pull request (owner answer 59).
+    let method = [("allow_squash_merge", "--squash"), ("allow_merge_commit", "--merge"), ("allow_rebase_merge", "--rebase")]
         .into_iter()
         .find(|(setting, _)| info[*setting].as_bool() != Some(false))
         .map(|(_, flag)| flag)
