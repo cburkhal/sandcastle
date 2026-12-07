@@ -23,7 +23,7 @@ use serde_json::Value;
 pub struct Proposal {
     /// The pull request, when there is one.
     pub url: Option<String>,
-    /// Whether it merges by itself once its checks pass.
+    /// Whether it was merged, or merges by itself once its checks pass.
     pub auto_merge: bool,
     /// One or two sentences: what was done, or why not.
     pub note: String,
@@ -45,18 +45,19 @@ pub fn github_slug(url: &str) -> Option<String> {
     (plain(owner) && plain(name)).then(|| format!("{owner}/{name}"))
 }
 
-/// Open or find the pull request from `head` and turn on auto-merge.
+/// Open or find the pull request from `head`, then merge it at once
+/// (`at_once`) or turn on auto-merge behind the required checks.
 /// `remote_url` is the remote `head` was published to; `title` and `body`
 /// describe a new pull request. Never fails: problems end up in the note.
-pub fn propose(repo: &Path, remote_url: &str, head: &str, title: &str, body: &str) -> Proposal {
-    propose_with(Path::new("gh"), repo, remote_url, head, title, body)
+pub fn propose(repo: &Path, remote_url: &str, head: &str, title: &str, body: &str, at_once: bool) -> Proposal {
+    propose_with(Path::new("gh"), repo, remote_url, head, title, body, at_once)
 }
 
-fn propose_with(gh: &Path, repo: &Path, remote_url: &str, head: &str, title: &str, body: &str) -> Proposal {
+fn propose_with(gh: &Path, repo: &Path, remote_url: &str, head: &str, title: &str, body: &str, at_once: bool) -> Proposal {
     let Some(slug) = github_slug(remote_url) else {
         return note("Not merged: the remote is not on github.com, so sandcastle opened no pull request.");
     };
-    match open(gh, repo, &slug, head, title, body) {
+    match open(gh, repo, &slug, head, title, body, at_once) {
         Ok(proposal) => proposal,
         Err(error) => note(&format!("Not merged: {error:#}")),
     }
@@ -66,7 +67,7 @@ fn note(text: &str) -> Proposal {
     Proposal { url: None, auto_merge: false, note: text.to_string() }
 }
 
-fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str) -> Result<Proposal> {
+fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str, at_once: bool) -> Result<Proposal> {
     let info = api(gh, repo, &[&format!("repos/{slug}")])?;
     let base = info["default_branch"].as_str().ok_or_else(|| anyhow!("GitHub named no default branch for {slug}"))?;
     let owner = slug.split('/').next().unwrap_or_default();
@@ -94,52 +95,91 @@ fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str)
     };
     let waits = |why: String| Proposal { url: Some(url.clone()), auto_merge: false, note: why };
     // From here on the pull request exists: every problem keeps its link.
-    Ok(match merge(gh, repo, slug, base, number, &url, &info) {
+    Ok(match merge(gh, repo, slug, base, (number, &url), &info, at_once) {
         Ok(proposal) => proposal,
         Err(error) => waits(format!("Pull request {url} waits for you: {error:#}")),
     })
 }
 
-fn merge(gh: &Path, repo: &Path, slug: &str, base: &str, number: u64, url: &str, info: &Value) -> Result<Proposal> {
-    let waits = |why: String| Proposal { url: Some(url.to_string()), auto_merge: false, note: why };
-    let checks = match required_checks(gh, repo, slug, base) {
-        Ok(checks) => checks,
-        // GitHub Free has no branch protection or rulesets for private
-        // repositories, so there can be no required checks.
-        Err(error) if format!("{error:#}").contains("Upgrade to GitHub Pro") => {
-            return Ok(waits(format!(
-                "Pull request {url} waits for you: {slug} is private on GitHub Free, which has no required status \
-                 checks or auto-merge for private repositories. Merge it yourself, or use GitHub Pro."
-            )));
-        }
-        Err(error) => return Err(error),
-    };
-    if !checks {
-        return Ok(waits(format!(
-            "Pull request {url} waits for you: {base} has no required status checks, so auto-merge would merge it \
-             untested. Add required checks to {base} to let it merge by itself."
-        )));
+/// `pull`: the pull request's number and link.
+fn merge(gh: &Path, repo: &Path, slug: &str, base: &str, (number, url): (u64, &str), info: &Value, at_once: bool) -> Result<Proposal> {
+    let method = method(info, slug)?;
+    let number = number.to_string();
+    if at_once {
+        run(gh, repo, &["pr", "merge", &number, "--repo", slug, method])
+            .context("merging it was refused (branch protection may require checks or a review)")?;
+        return Ok(Proposal { url: Some(url.to_string()), auto_merge: true, note: format!("Pull request {url} was merged into {base}.") });
     }
-    if info["allow_auto_merge"].as_bool() != Some(true) {
-        return Ok(waits(format!(
-            "Pull request {url} waits for you: auto-merge is off for {slug}. Turn on \"Allow auto-merge\" in the \
-             repository's settings."
-        )));
+    if let Some(why) = not_ready(gh, repo, slug, base, info)? {
+        return Ok(Proposal { url: Some(url.to_string()), auto_merge: false, note: format!("Pull request {url} waits for you: {why}") });
     }
-    // The repository decides which methods exist; sandcastle prefers one that
-    // gives the default branch one commit per pull request (owner answer 59).
-    let method = [("allow_squash_merge", "--squash"), ("allow_merge_commit", "--merge"), ("allow_rebase_merge", "--rebase")]
-        .into_iter()
-        .find(|(setting, _)| info[*setting].as_bool() != Some(false))
-        .map(|(_, flag)| flag)
-        .ok_or_else(|| anyhow!("{slug} allows no merge method"))?;
-    run(gh, repo, &["pr", "merge", &number.to_string(), "--repo", slug, "--auto", method])
-        .context("auto-merge could not be turned on")?;
+    run(gh, repo, &["pr", "merge", &number, "--repo", slug, "--auto", method]).context("auto-merge could not be turned on")?;
     Ok(Proposal {
         url: Some(url.to_string()),
         auto_merge: true,
         note: format!("Pull request {url} merges into {base} by itself once its required checks pass."),
     })
+}
+
+/// The merge method: the repository decides which exist; sandcastle prefers
+/// one commit per pull request on the default branch (owner answer 59).
+fn method(info: &Value, slug: &str) -> Result<&'static str> {
+    [("allow_squash_merge", "--squash"), ("allow_merge_commit", "--merge"), ("allow_rebase_merge", "--rebase")]
+        .into_iter()
+        .find(|(setting, _)| info[*setting].as_bool() != Some(false))
+        .map(|(_, flag)| flag)
+        .ok_or_else(|| anyhow!("{slug} allows no merge method"))
+}
+
+/// Why auto-merge behind required checks cannot work here, if it cannot.
+fn not_ready(gh: &Path, repo: &Path, slug: &str, base: &str, info: &Value) -> Result<Option<String>> {
+    let checks = match required_checks(gh, repo, slug, base) {
+        Ok(checks) => checks,
+        // GitHub Free has no branch protection or rulesets for private
+        // repositories, so there can be no required checks.
+        Err(error) if format!("{error:#}").contains("Upgrade to GitHub Pro") => {
+            return Ok(Some(format!(
+                "{slug} is private on GitHub Free, which has no required status checks or auto-merge for private \
+                 repositories. Use GitHub Pro, or \"Merge at once\" if no check is needed."
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if !checks {
+        return Ok(Some(format!(
+            "{base} has no required status checks, so auto-merge would merge untested. Add required checks to {base}, \
+             or choose \"Merge at once\"."
+        )));
+    }
+    if info["allow_auto_merge"].as_bool() != Some(true) {
+        return Ok(Some(format!("auto-merge is off for {slug}. Turn on \"Allow auto-merge\" in the repository's settings.")));
+    }
+    Ok(None)
+}
+
+/// Whether merging after publishing can work for the repo at `repo`, as a
+/// sentence for the owner when they turn it on (owner answer 62). `at_once`:
+/// merge without waiting for checks.
+pub fn check(repo: &Path, remote_url: &str, at_once: bool) -> String {
+    check_with(Path::new("gh"), repo, remote_url, at_once)
+}
+
+fn check_with(gh: &Path, repo: &Path, remote_url: &str, at_once: bool) -> String {
+    let Some(slug) = github_slug(remote_url) else {
+        return "The remote is not on github.com: sandcastle will open no pull request.".into();
+    };
+    let ready = || -> Result<Option<String>> {
+        let info = api(gh, repo, &[&format!("repos/{slug}")])?;
+        let base = info["default_branch"].as_str().ok_or_else(|| anyhow!("GitHub named no default branch for {slug}"))?;
+        method(&info, &slug)?;
+        if at_once { Ok(None) } else { not_ready(gh, repo, &slug, base, &info) }
+    };
+    match ready() {
+        Ok(None) if at_once => format!("Ready: published branches of {slug} are merged at once."),
+        Ok(None) => format!("Ready: {slug} has required checks and allows auto-merge."),
+        Ok(Some(why)) => format!("Pull requests will wait for you: {why}"),
+        Err(error) => format!("Cannot merge yet: {error:#}"),
+    }
 }
 
 fn pull_of(pull: &Value) -> Result<(u64, String)> {
@@ -259,7 +299,7 @@ esac
     const PROTECTED: &str = r#"{"protection": {"required_status_checks": {"enforcement_level": "everyone", "contexts": ["test"]}}}"#;
 
     fn propose_fake(gh: &Path, dir: &Path) -> Proposal {
-        propose_with(gh, dir, "git@github.com:acme/app.git", "sandcastle/fix", "fix", "body")
+        propose_with(gh, dir, "git@github.com:acme/app.git", "sandcastle/fix", "fix", "body", false)
     }
 
     #[test]
@@ -319,10 +359,28 @@ esac
     }
 
     #[test]
+    fn merging_at_once_needs_no_checks_and_the_switch_says_what_will_happen() {
+        let (gh, dir) = fake_gh("once", REPO, r#"{"protected": false}"#, "[]", "[]");
+        let proposal = propose_with(&gh, &dir, "git@github.com:acme/app.git", "sandcastle/fix", "fix", "body", true);
+        assert!(proposal.note.contains("was merged"), "{}", proposal.note);
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.contains("pr merge 7 --repo acme/app --squash"), "{log}");
+        assert!(!log.contains("--auto"), "{log}");
+        assert!(!log.contains("rules/branches"), "{log}");
+
+        let url = "https://github.com/acme/app";
+        assert!(check_with(&gh, &dir, url, true).starts_with("Ready"));
+        assert!(check_with(&gh, &dir, url, false).contains("no required status checks"));
+        let (gh, dir) = fake_gh("ready", REPO, PROTECTED, "[]", "[]");
+        assert!(check_with(&gh, &dir, url, false).starts_with("Ready"));
+        assert!(check_with(&gh, &dir, "https://gitlab.com/a/b", false).contains("not on github.com"));
+    }
+
+    #[test]
     fn problems_become_notes() {
-        let missing = propose_with(Path::new("/nonexistent/gh"), Path::new("/"), "https://github.com/acme/app", "h", "t", "b");
+        let missing = propose_with(Path::new("/nonexistent/gh"), Path::new("/"), "https://github.com/acme/app", "h", "t", "b", false);
         assert!(missing.note.contains("not installed"), "{}", missing.note);
-        let other = propose_with(Path::new("gh"), Path::new("/"), "https://gitlab.com/acme/app", "h", "t", "b");
+        let other = propose_with(Path::new("gh"), Path::new("/"), "https://gitlab.com/acme/app", "h", "t", "b", false);
         assert!(other.note.contains("not on github.com"), "{}", other.note);
     }
 }

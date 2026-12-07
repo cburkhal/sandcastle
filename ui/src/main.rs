@@ -21,7 +21,7 @@ use sandcastle::agent::Agent;
 use sandcastle::core::lifecycle::{self, App};
 use sandcastle::core::session::{self, Session, Step};
 use sandcastle::core::up::{self, RunningBox};
-use sandcastle::core::state::PushMode;
+use sandcastle::core::state::{MergeMode, PushMode};
 use sandcastle::core::{config, git, push, state};
 use sandcastle::firewall::Prompt;
 use sandcastle::runtime::apple_container::AppleContainer;
@@ -99,6 +99,9 @@ struct Inner {
     image_job: std::sync::Mutex<ImageJob>,
     /// Running boxes whose agent was seen logged in; not checked again.
     logged_in: std::sync::Mutex<HashSet<String>>,
+    /// Boxes being started, by name, with the stage the start is in. Starts
+    /// run side by side; the window shows each box's stage.
+    starting: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// How long a setup check is reused. The window refreshes every 5 seconds.
@@ -130,6 +133,15 @@ impl Inner {
     fn set_progress(&self, step: u8, text: &str) {
         if let Ok(mut progress) = self.progress.lock() {
             *progress = Progress { step, text: text.to_string() };
+        }
+    }
+
+    fn set_starting(&self, name: &str, stage: Option<&str>) {
+        if let Ok(mut starting) = self.starting.lock() {
+            match stage {
+                Some(stage) => starting.insert(name.to_string(), stage.to_string()),
+                None => starting.remove(name),
+            };
         }
     }
 
@@ -282,10 +294,12 @@ struct BoxView {
     name: String,
     repo: String,
     running: bool,
-    /// "off", "ask" or "always": what `git push` in the box leads to.
+    /// "off", "ask", "always" or "all": what `git push` in the box leads to.
     push_mode: &'static str,
-    /// Whether a published branch gets a pull request that merges by itself.
-    merge: bool,
+    /// "off", "checks" or "always": what follows a publish.
+    merge: &'static str,
+    /// Hosts the box was refused or could not reach lately: (host, why).
+    refused: Vec<(String, String)>,
     /// Branches the agent asked to publish and the owner has not decided on.
     requests: Vec<push::Request>,
     /// The vendor the box uses; `None` for a box from before vendors.
@@ -344,6 +358,9 @@ struct Status {
     service: service::State,
     /// How many vault keys the macOS Keychain holds a copy of.
     saved_keys: usize,
+    /// Boxes being started, by name, with the stage each start is in. A new
+    /// box may not have a record yet.
+    starting: HashMap<String, String>,
 }
 
 #[tauri::command]
@@ -430,7 +447,8 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             has_terminal: agent.terminal().is_some(),
             running,
             push_mode: record.push.name(),
-            merge: record.merge,
+            merge: record.merge.name(),
+            refused: sandcastle::relay::log::recent_refusals(&state::box_dir(&inner.home, &record.name).join("relay.log"), 5),
             // A broken request file must not hide the box.
             requests: push::pending(&inner.home, &record.name).unwrap_or_default(),
             vendor: record.vendor,
@@ -460,6 +478,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
         vendor_failures,
         service: service::state(),
         saved_keys: sandcastle::secrets::key_cache().count(),
+        starting: inner.starting.lock().map(|starting| starting.clone()).unwrap_or_default(),
     })
 }
 
@@ -724,8 +743,32 @@ async fn current_session(inner: &Inner) -> Result<Arc<Session>, String> {
 #[tauri::command]
 async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>, agent: Option<String>) -> Result<(), String> {
     let session = current_session(&inner).await?;
+    let name = state::box_name(&state::box_root(Path::new(&path)).map_err(text)?);
+    {
+        let mut starting = inner.starting.lock().map_err(|_| "internal error".to_string())?;
+        if starting.contains_key(&name) {
+            return Err("this box is already starting".into());
+        }
+        starting.insert(name.clone(), "Checking the box image".into());
+    }
+    let started = start_one(&inner, &session, &name, path, vendor, agent).await;
+    inner.set_starting(&name, None);
+    started
+}
+
+async fn start_one(
+    inner: &Arc<Inner>,
+    session: &Session,
+    name: &str,
+    path: String,
+    vendor: Option<String>,
+    agent: Option<String>,
+) -> Result<(), String> {
+    if inner.boxes.lock().await.contains_key(name) {
+        return Err("this box is already running".into());
+    }
     // Blocking: the first box of an agent builds its image, which takes minutes.
-    let worker = Arc::clone(&inner);
+    let worker = Arc::clone(inner);
     let plan = tauri::async_runtime::spawn_blocking(move || {
         up::plan(&worker.cx(), Path::new(&path), vendor.as_deref(), agent.as_deref())
     })
@@ -736,7 +779,7 @@ async fn start_box(inner: Shared<'_>, path: String, vendor: Option<String>, agen
         inner.notice(format!("Not in the box: {note}"));
     }
     let cx = inner.cx();
-    let running = up::start(&cx, &session, plan).await.map_err(text)?;
+    let running = up::start(&cx, session, plan, &|stage| inner.set_starting(name, Some(stage))).await.map_err(text)?;
     if let Ok(mut seen) = inner.logged_in.lock() {
         seen.remove(&running.name);
     }
@@ -837,10 +880,18 @@ async fn approve_push(inner: Shared<'_>, name: String, repo: Option<String>, bra
     Ok(published.report(&push::label(repo.as_deref(), &branch)))
 }
 
-/// Turn merging after publishing on or off for a box.
+/// Set what follows a publish for a box: "off", "checks" or "always".
+/// Returns what to expect for each of its repos.
 #[tauri::command]
-async fn set_box_merge(inner: Shared<'_>, name: String, on: bool) -> Result<(), String> {
-    push::set_merging(&inner.home, &name, on).map_err(text)
+async fn set_box_merge(inner: Shared<'_>, name: String, mode: String) -> Result<Vec<String>, String> {
+    let mode = MergeMode::parse(&mode).ok_or("unknown merge setting")?;
+    let record = state::load(&inner.home, &name).map_err(text)?.ok_or("this box no longer exists")?;
+    let home = inner.home.clone();
+    // Asks GitHub whether merging can work (owner answer 62): network, so not here.
+    tauri::async_runtime::spawn_blocking(move || push::set_merging(&home, &name, &record.repo, mode))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(text)
 }
 
 /// Change the vendor of a stopped box; it applies at its next start.
@@ -953,12 +1004,24 @@ fn main() {
         requirements: Default::default(),
         image_job: std::sync::Mutex::new(ImageJob::NotStarted),
         logged_in: std::sync::Mutex::new(HashSet::new()),
+        starting: Default::default(),
     });
 
     let on_exit = Arc::clone(&inner);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(inner)
+        // The window opens hidden and shows itself once the page has drawn,
+        // so it never shows black. Should the page fail, it shows anyway.
+        .setup(|app| {
+            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let _ = window.show();
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![status, check_again, build_image, download_installer, secrets_server, secrets_login, get_settings, save_settings, copy_command, open_terminal, open_link, open_config, progress, unlock, start_box, stop_box, delete_box, open_chat, box_terminal, set_push_mode, set_box_merge, set_box_vendor, set_box_hosts, retry_vendors, firewall_service, forget_keys, review_push, approve_push, deny_push, fetch, lock])
         .build(tauri::generate_context!())
         .expect("the app could not start")

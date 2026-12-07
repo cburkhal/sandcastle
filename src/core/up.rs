@@ -291,8 +291,12 @@ pub fn terminal(cx: &App, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Start the box for `plan` in `session`. Prompts for nothing.
-pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<RunningBox> {
+/// What a box start is doing, for a front end that shows it.
+pub type OnStep<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Start the box for `plan` in `session`. Prompts for nothing. `step` is told
+/// each stage as it begins.
+pub async fn start(cx: &App<'_>, session: &Session, plan: Plan, step: OnStep<'_>) -> Result<RunningBox> {
     let Plan { repo, agent: kind, vendor, sources, name, image_tag, image_digest, .. } = plan;
     let agent = cx.agent(Some(&kind))?;
     let box_dir = state::box_dir(cx.home, &name);
@@ -331,7 +335,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let last = state::load(cx.home, &name)?;
     // The owner's setting for this box survives restarts.
     let push_mode = last.as_ref().map(|record| record.push).unwrap_or_default();
-    let merge = last.as_ref().is_some_and(|record| record.merge);
+    let merge = last.as_ref().map(|record| record.merge).unwrap_or_default();
     let extra_hosts = last.as_ref().map(|record| record.extra_hosts.clone()).unwrap_or_default();
     let private_hosts = last.as_ref().map(|record| record.private_hosts.clone()).unwrap_or_default();
     let last_port = last.and_then(|record| record.ui_port);
@@ -356,6 +360,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     };
 
     // --- 2. Network and volumes. ---
+    step("Preparing network and volumes");
     let record = BoxRecord {
         name: name.clone(),
         repo,
@@ -401,6 +406,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     fs::set_permissions(&fetcher, fs::Permissions::from_mode(0o755))?;
 
     // --- 3. The box. From here on, failures must remove it again. ---
+    step("Starting the box");
     let password = relay::random_token(32)?;
     let spec = box_spec(
         agent,
@@ -418,7 +424,7 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     let mut tasks = Vec::new();
     let served = serve(
         cx, session, agent, &record, &egress_hosts, gateway, &network.subnet, llm.clone(), log.clone(), ui_listener, &password,
-        &sources, &mut tasks,
+        &sources, &mut tasks, step,
     )
     .await;
     match served {
@@ -475,6 +481,7 @@ async fn serve(
     password: &str,
     sources: &[git::Source],
     tasks: &mut Vec<JoinHandle<()>>,
+    step: OnStep<'_>,
 ) -> Result<(Option<Arc<UiGateway>>, Option<SocketAddr>)> {
     let name = &record.name;
     let failed = |error: anyhow::Error| {
@@ -483,6 +490,7 @@ async fn serve(
     };
 
     // --- 4. Firewall rules, then the relay's box-side listeners. ---
+    step("Loading firewall rules and the relay");
     // The agent waits for the relay, so it starts only after the rules are in place.
     let box_ip = box_address(cx, name).await.map_err(failed)?;
     let wait = Duration::from_secs(20);
@@ -501,6 +509,7 @@ async fn serve(
         log.line(&format!("up: firewall rules loaded on {interface}"));
     }
     // The box's clone must exist before the agent starts in it.
+    step("Updating the box's clone");
     git::seed(cx, name, sources).map_err(failed)?;
 
     if let Some(llm) = llm {
@@ -530,6 +539,7 @@ async fn serve(
     })));
 
     // --- 5. The agent starts once the relay answers; then the UI gateway. ---
+    step("Waiting for the agent");
     let (Some(web), Some(ui_listener)) = (web, ui_listener) else {
         // No web UI to wait for. A logged-in agent that fails at once should
         // fail the start, with its output, not stop silently a moment later.
@@ -573,7 +583,7 @@ pub async fn run(cx: &App<'_>, store: &mut dyn SecretStore, path: &Path, options
     for (vendor, error) in session.failed_vendors().iter().filter(|(vendor, _)| Some(vendor) != plan.vendor.as_ref()) {
         eprintln!("Note: vendor {vendor} is not usable in this session: {error}");
     }
-    let running = start(cx, &session, plan).await?;
+    let running = start(cx, &session, plan, &|_| {}).await?;
     let agent = cx.agent(Some(&running.agent))?;
 
     let url = running.open_url(cx)?;

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 
 use sandcastle::core::git::REMOTE;
 use sandcastle::core::lifecycle::{self, App};
-use sandcastle::core::state::{self, PushMode};
+use sandcastle::core::state::{self, MergeMode, PushMode};
 use sandcastle::core::{config, push};
 use sandcastle::core::up::Options;
 use sandcastle::runtime::apple_container::AppleContainer;
@@ -100,16 +100,18 @@ enum Command {
     /// Show or set what `git push` in the box leads to
     PushMode {
         /// off: refused. ask: you approve each push (default). always:
-        /// published at once, except changes to CI configuration
+        /// published at once, except CI changes and rewrites. all: everything
+        /// published at once
         mode: Option<String>,
         /// A directory inside the repo
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
-    /// Show or set whether a published branch gets a pull request that
-    /// GitHub merges once its required checks pass (needs `gh` logged in)
+    /// Show or set what follows a publish: nothing, a pull request merged once
+    /// its required checks pass, or one merged at once (needs `gh` logged in)
     Merge {
-        /// on or off. Without: show the setting
+        /// off, checks (merge once required checks pass) or always (merge at
+        /// once, no checks). Without: show the setting
         setting: Option<String>,
         /// A directory inside the repo
         #[arg(long, default_value = ".")]
@@ -268,23 +270,27 @@ fn push(cx: &App, path: &std::path::Path, branch: Option<&str>, repo: Option<&st
 }
 
 fn merge(cx: &App, path: &std::path::Path, setting: Option<&str>) -> Result<()> {
-    let name = state::box_name(&state::find_box(cx.home, path)?.0);
-    let on = match setting {
-        None => {
-            println!("{}", if push::merging(cx.home, &name)? { "on" } else { "off" });
-            return Ok(());
-        }
-        Some("on") => true,
-        Some("off") => false,
-        Some(other) => bail!("unknown setting \"{other}\" (on, off)"),
+    let root = state::find_box(cx.home, path)?.0;
+    let name = state::box_name(&root);
+    let Some(setting) = setting else {
+        println!("{}", push::merging(cx.home, &name)?.name());
+        return Ok(());
     };
-    push::set_merging(cx.home, &name, on)?;
-    if on {
-        println!("A published branch gets a pull request to the default branch, merged by GitHub once its required checks pass.");
-        println!("Needs the GitHub CLI logged in on this Mac (gh auth login). Without required checks the pull request waits for you.");
-        println!("WARNING: the agent's code then reaches the default branch without your review; the required checks are the only gate.");
-    } else {
-        println!("Published branches get no pull request from sandcastle.");
+    let mode = MergeMode::parse(setting).ok_or_else(|| anyhow!("unknown setting \"{setting}\" (off, checks, always)"))?;
+    let expect = push::set_merging(cx.home, &name, &root, mode)?;
+    match mode {
+        MergeMode::Off => println!("Published branches stay as {REMOTE}/<branch>; sandcastle opens no pull request."),
+        MergeMode::Checks => {
+            println!("A published branch gets a pull request to the default branch, merged by GitHub once its required checks pass.");
+            println!("WARNING: the agent's code then reaches the default branch without your review; the required checks are the only gate.");
+        }
+        MergeMode::Always => {
+            println!("A published branch gets a pull request to the default branch, merged at once.");
+            println!("WARNING: the agent's code reaches the default branch at once, without review or checks.");
+        }
+    }
+    for line in expect {
+        println!("{line}");
     }
     Ok(())
 }
@@ -295,7 +301,7 @@ fn push_mode(cx: &App, path: &std::path::Path, mode: Option<&str>) -> Result<()>
         println!("{}", push::mode(cx.home, &name)?.name());
         return Ok(());
     };
-    let mode = PushMode::parse(mode).ok_or_else(|| anyhow!("unknown mode \"{mode}\" (off, ask, always)"))?;
+    let mode = PushMode::parse(mode).ok_or_else(|| anyhow!("unknown mode \"{mode}\" (off, ask, always, all)"))?;
     push::set_mode(cx.home, &name, mode)?;
     match mode {
         PushMode::Off => println!("`git push` in the box is refused. Take commits with `sandcastle fetch`."),
@@ -303,7 +309,12 @@ fn push_mode(cx: &App, path: &std::path::Path, mode: Option<&str>) -> Result<()>
         PushMode::Always => {
             println!("`git push` in the box is published at once as {REMOTE}/<branch>, without review.");
             println!("WARNING: CI that runs on pushes then runs the agent's code with the secrets its workflows have.");
-            println!("Pushes that change CI configuration still wait for you.");
+            println!("Pushes that change CI configuration or rewrite a published branch still wait for you.");
+        }
+        PushMode::All => {
+            println!("`git push` in the box is published at once as {REMOTE}/<branch>, everything included:");
+            println!("changes to CI configuration and rewrites of published branches no longer wait for you.");
+            println!("WARNING: CI that runs on pushes then runs the agent's code, workflows included, with their secrets.");
         }
     }
     Ok(())

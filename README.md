@@ -252,7 +252,8 @@ What a push leads to is set per box, on your Mac:
 ```
 sandcastle push-mode            # show it
 sandcastle push-mode ask        # default: every push waits for you
-sandcastle push-mode always     # published at once, without review
+sandcastle push-mode always     # published at once; CI changes and rewrites still wait for you
+sandcastle push-mode all        # everything published at once, nothing held back
 sandcastle push-mode off        # refused; you use `sandcastle fetch`
 ```
 
@@ -276,10 +277,12 @@ Be careful with `always`: once a branch is on your remote, CI that runs on pushe
 With `always`, the least manual way is to let GitHub merge:
 
 ```
-sandcastle merge on
+sandcastle merge checks   # pull request, merged by GitHub once the required checks pass
+sandcastle merge always   # pull request, merged at once
+sandcastle merge off      # default: the branch stays as sandcastle/<branch>
 ```
 
-After each publish your Mac opens a pull request from `sandcastle/<branch>` to the default branch (or reuses the open one) and turns on GitHub's auto-merge, so it merges once the required checks pass. It needs the GitHub CLI logged in on your Mac (`brew install gh`, `gh auth login`), "Allow auto-merge" in the repository's settings and required status checks on the default branch. Without required checks the pull request waits for you, because auto-merge would merge it untested. With merging on, the agent's code reaches your default branch without your review: the checks are the only gate. `sandcastle merge off` turns it off; the app has it under "After publishing".
+After each publish your Mac opens a pull request from `sandcastle/<branch>` to the default branch (or reuses the open one). It needs the GitHub CLI logged in on your Mac (`brew install gh`, `gh auth login`). With `checks` it turns on GitHub's auto-merge; that needs "Allow auto-merge" in the repository's settings and required status checks on the default branch, which private repositories on GitHub Free cannot have. Without them the pull request waits for you. With `always` it merges at once, checks or not, also on GitHub Free. Setting a mode tells you whether it can work for each repository. Either way the agent's code reaches your default branch without your review. The app has these under "After publishing", listed from safest to least safe.
 
 A box does not need a Git repository. In a folder that is not inside one, `up` starts a box with an empty workspace; nothing from the folder is in it. The agent can create a repository there or clone a public one. To get its commits out, run `git init` in the folder on your Mac, then `sandcastle fetch`.
 

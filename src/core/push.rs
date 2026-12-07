@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::{self, Source, REMOTE};
 use super::lifecycle::App;
-use super::state::{self, PushMode};
+use super::state::{self, MergeMode, PushMode};
 use crate::forge::{self, Proposal};
 use crate::relay::log::Log;
 use crate::runtime::BoxState;
@@ -350,13 +350,15 @@ impl Gate {
                 ))
             }
             PushMode::Ask => wait(None),
-            PushMode::Always => {
+            current @ (PushMode::Always | PushMode::All) => {
                 git::fetch_with(host, server)?;
                 let summary = summarize(host, branch)?;
-                if summary.touches_ci {
+                // `all`: the owner chose to hold back nothing (owner answer 61).
+                let guarded = current == PushMode::Always;
+                if guarded && summary.touches_ci {
                     return wait(Some("it changes CI configuration".into()));
                 }
-                if summary.drops > 0 {
+                if guarded && summary.drops > 0 {
                     return wait(Some(format!("it rewrites the published branch: {} published commit(s) dropped", summary.drops)));
                 }
                 let mut published = push_to_remote(host, branch)?;
@@ -439,20 +441,40 @@ impl Published {
     }
 }
 
-/// Whether the box's owner turned on merging after publishing.
-pub fn merging(home: &Path, box_name: &str) -> Result<bool> {
-    Ok(state::load(home, box_name)?.is_some_and(|record| record.merge))
+/// What happens after a branch of the box was published.
+pub fn merging(home: &Path, box_name: &str) -> Result<MergeMode> {
+    Ok(state::load(home, box_name)?.map(|record| record.merge).unwrap_or_default())
 }
 
-/// Turn merging after publishing on or off for a box.
-pub fn set_merging(home: &Path, box_name: &str, on: bool) -> Result<()> {
-    state::update(home, box_name, |record| record.merge = on)
+/// Set what happens after publishing. Returns, for a mode that merges, what
+/// to expect for each of the box's repos (owner answer 62).
+pub fn set_merging(home: &Path, box_name: &str, root: &Path, mode: MergeMode) -> Result<Vec<String>> {
+    state::update(home, box_name, |record| record.merge = mode)?;
+    if mode == MergeMode::Off {
+        return Ok(Vec::new());
+    }
+    let sources = git::sources(root)?.0;
+    Ok(sources
+        .iter()
+        .map(|source| {
+            let host = source.host_repo();
+            let said = match remote(host).and_then(|remote| git(host, &["remote", "get-url", &remote])) {
+                Ok(url) => forge::check(host, url.trim(), mode == MergeMode::Always),
+                Err(error) => format!("Nothing to merge into: {error:#}"),
+            };
+            match &source.name {
+                Some(name) => format!("{name}: {said}"),
+                None => said,
+            }
+        })
+        .collect())
 }
 
 /// For a box with merging on: open the pull request for what was just
 /// published and turn on auto-merge. Never fails the publish.
 fn propose_merge(home: &Path, box_name: &str, repo: &Path, summary: &Summary, published: &mut Published) {
-    if !merging(home, box_name).unwrap_or(false) {
+    let mode = merging(home, box_name).unwrap_or_default();
+    if mode == MergeMode::Off {
         return;
     }
     let url = git(repo, &["remote", "get-url", &published.remote]).unwrap_or_default();
@@ -469,7 +491,7 @@ fn propose_merge(home: &Path, box_name: &str, repo: &Path, summary: &Summary, pu
             body.push_str(&format!("- {subject}\n"));
         }
     }
-    published.merge = Some(forge::propose(repo, url.trim(), &published.branch, &title, &body));
+    published.merge = Some(forge::propose(repo, url.trim(), &published.branch, &title, &body, mode == MergeMode::Always));
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
