@@ -29,7 +29,7 @@ Open sandcastle. Until everything is in place it shows a setup list; each step s
 
 1. **Apple container**: Download and install fetches Apple's signed installer (the version sandcastle is tested with, checked against a pinned SHA-256) and opens macOS Installer, which asks for your admin password.
 2. **Box image**: builds by itself once `container` is installed. It takes a few minutes and needs no password.
-3. **LLM gateway**: Open settings, add a vendor and paste its key (see below).
+3. **LLM gateway**: optional. OpenCode boxes need a vendor: add one under Settings (the gear button) and paste its key (see below). With only a Claude subscription, skip it and use [Claude Code boxes](#claude-code-boxes).
 
 Then press **Unlock**. macOS asks for Touch ID or your password once, to load the firewall rules. To skip even that, turn on the firewall service once in Settings, Unlocking (see [Admin prompts](#admin-prompts)).
 
@@ -111,11 +111,11 @@ Commands that act on a box find it from the current folder; `--path` names anoth
 
 ## Keys in Bitwarden
 
-If you keep secrets in Bitwarden, a vendor's key can stay there. Settings, Vendors, "Key kept in: Bitwarden" takes a reference such as `bitwarden://<item name>/password` instead of the key (field `password`, `username`, `uri` or `notes`). Settings, Key storage makes Bitwarden the default for new vendors.
+If you keep secrets in Bitwarden, a vendor's key can stay there. Settings, Vendors, "Key kept in: Bitwarden" takes a reference such as `bitwarden://<item name>/password` instead of the key (field `password`, `username`, `uri` or `notes`). Settings, Unlocking, Keys makes Bitwarden the default for new vendors.
 
 This needs the Bitwarden CLI (`brew install bitwarden-cli`). The setup list then also checks that it is logged in, and can log it in for you (bitwarden.com, bitwarden.eu or your own server, with a two-step code if asked). A new-device verification code can only be typed into `bw` in Terminal: run `bw login` there and click Check again.
 
-Unlocking needs your Bitwarden master password only when a key is not in the macOS Keychain yet: sandcastle keeps a copy of each key it read (Keychain service "sandcastle key cache"), never the master password. Bitwarden stays the source: a key the gateway refuses is dropped from the Keychain and read from the vault again. Settings, Unlocking, Remove saved keys (or `sandcastle forget-keys`) removes the copies.
+Unlocking needs your Bitwarden master password only when a key is not in the macOS Keychain yet: sandcastle keeps a copy of each key it read (Keychain service "sandcastle key cache"), never the master password. Bitwarden stays the source: a key the gateway refuses is dropped from the Keychain and read from the vault again. Settings, Unlocking, Keys, Remove saved keys (or `sandcastle forget-keys`) removes the copies.
 
 In the config file a vendor then looks like this:
 

@@ -120,15 +120,6 @@
 
     <form id="settings" hidden novalidate>
       <fieldset data-settings-tab="vendors">
-        <legend>Key storage</legend>
-        <p class="hint">Where vendor keys are kept. New vendors use the default; each vendor can choose another.</p>
-        <div class="segments" role="radiogroup" aria-label="Default key storage">
-          <label><input type="radio" name="default-store" value="keychain"> macOS Keychain</label>
-          <label><input type="radio" name="default-store" value="bitwarden"> Bitwarden</label>
-        </div>
-        <p class="hint"><strong>macOS Keychain:</strong> paste the key once; nothing else to install, no password at unlock. <strong>Bitwarden:</strong> the key stays in your vault; needs the Bitwarden CLI (the setup list shows what is missing once you lock), and the master password when a key is read from the vault.</p>
-      </fieldset>
-      <fieldset data-settings-tab="vendors">
         <legend>Vendors</legend>
         <p class="hint">The LLM gateways (OpenAI-compatible URLs) the agent's model requests go to; each box uses one. A key pasted here goes into the macOS Keychain, never into the config file. Keys are read when you unlock.</p>
         <div id="vendors"></div>
@@ -166,20 +157,28 @@
         <p class="hint">Used by boxes started after saving.</p>
       </fieldset>
       <fieldset data-settings-tab="unlocking">
-        <legend>Unlocking</legend>
-        <p class="hint">These act at once; they are not part of Save.</p>
+        <legend>Firewall service</legend>
+        <p id="service-state"></p>
+        <p class="hint">With the firewall service on, unlocking needs no Touch ID or macOS password. macOS runs sandcastle's firewall part as root. It takes requests only from admin users of this Mac, and only a box's addresses: it writes the firewall rules itself, so it can confine a box and nothing else. These buttons act at once.</p>
+        <div class="actions">
+          <button id="service-on" type="button">Turn on</button>
+          <button id="service-settings" type="button">Open System Settings</button>
+          <button id="service-off" type="button">Turn off</button>
+        </div>
+      </fieldset>
+      <fieldset data-settings-tab="unlocking">
+        <legend>Keys</legend>
         <div>
-          <p id="service-state"></p>
-          <p class="hint">With the firewall service on, unlocking needs no Touch ID or macOS password. macOS runs sandcastle's firewall part as root. It takes requests only from admin users of this Mac, and only a box's addresses: it writes the firewall rules itself, so it can confine a box and nothing else.</p>
-          <div class="actions">
-            <button id="service-on" type="button">Turn on</button>
-            <button id="service-settings" type="button">Open System Settings</button>
-            <button id="service-off" type="button">Turn off</button>
+          <p class="field-title">Where new vendors' keys go</p>
+          <div class="segments" role="radiogroup" aria-label="Where new vendors' keys go">
+            <label><input type="radio" name="default-store" value="keychain"> macOS Keychain</label>
+            <label><input type="radio" name="default-store" value="bitwarden"> Bitwarden</label>
           </div>
+          <p class="hint"><strong>macOS Keychain:</strong> paste the key once; nothing else to install, no password at unlock. <strong>Bitwarden:</strong> the key stays in your vault; needs the Bitwarden CLI, and the master password when a key is read from the vault. Each vendor can still choose the other one. Saved with Save.</p>
         </div>
         <div>
           <p id="saved-keys"></p>
-          <p class="hint">So that unlocking does not ask for your Bitwarden master password, sandcastle saves a copy of each LLM key it reads from your vault in the macOS Keychain (shown in Keychain Access as "sandcastle key cache"). A copy the gateway refuses is replaced from the vault. Removing the copies changes nothing in your vault: the next unlock asks for the master password once and saves them again.</p>
+          <p class="hint">For keys in Bitwarden: so that unlocking does not ask for your master password, sandcastle saves a copy of each key it reads from your vault in the macOS Keychain (shown in Keychain Access as "sandcastle key cache"). A copy the gateway refuses is replaced from the vault. Removing the copies changes nothing in your vault: the next unlock asks for the master password once and saves them again. Acts at once.</p>
           <div class="actions">
             <button id="forget-keys" type="button">Remove saved keys</button>
           </div>

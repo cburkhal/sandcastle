@@ -141,7 +141,10 @@ pub fn choose_vendor(vendors: &[String], asked: Option<&str>, kept: Option<&str>
         }
         _ => match vendors {
             [only] => Ok(only.clone()),
-            [] => bail!("no LLM gateway configured: add a vendor in the app's settings or in the config file"),
+            [] => bail!(
+                "OpenCode boxes need an LLM gateway, and none is configured: add a vendor in the app's settings or with \
+                 `sandcastle key set <name> --url https://<gateway-host>`, or start a Claude (subscription) box instead"
+            ),
             _ => bail!("several vendors are configured ({list}); choose one for this box"),
         },
     }

@@ -98,11 +98,13 @@ fn own(config: &Result<Config>, config_path: &Path, anchor: Option<bool>, image:
             let names: Vec<String> = config.vendors().into_keys().collect();
             Requirement::met("llm", LLM, format!("Vendors: {}", names.join(", ")))
         }
-        Ok(_) => Requirement::missing(
+        // Optional (owner answer 72): Claude Code boxes use the owner's
+        // subscription and need no gateway.
+        Ok(_) => Requirement::met(
             "llm",
             LLM,
-            "At least one vendor: a gateway the agent's model requests go to (an OpenAI-compatible URL), and its key.",
-            vec![Fix::Settings],
+            "Optional. OpenCode boxes need a vendor: a gateway the agent's model requests go to (an OpenAI-compatible URL), \
+             and its key. Add one under Settings (the gear button). Without one, only Claude (subscription) boxes can start.",
         ),
         Err(_) => Requirement::missing("llm", LLM, "Fix the config file first.", Vec::new()),
     });
@@ -138,7 +140,8 @@ mod tests {
         assert!(step(&list, "firewall").met, "unlocking adds the line");
         assert!(step(&list, "firewall").detail.contains("added when you unlock"));
         assert_eq!(step(&list, "image").fixes, [Fix::Run(Action::BuildImage)]);
-        assert_eq!(step(&list, "llm").fixes, [Fix::Settings]);
+        assert!(step(&list, "llm").met, "a vendor is optional: Claude boxes need none");
+        assert!(step(&list, "llm").detail.starts_with("Optional"));
     }
 
     #[test]

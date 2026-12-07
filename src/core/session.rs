@@ -125,13 +125,8 @@ impl Session {
         cli: Option<&Path>,
         progress: &dyn Fn(Step),
     ) -> Result<Self> {
+        // No vendor is fine: Claude Code boxes need none (owner answer 72).
         let config = config::load(cx.home)?;
-        if config.vendors().is_empty() {
-            return Err(anyhow!(
-                "no LLM gateway configured: add a vendor in the app's settings, or [vendors.<name>] to {}",
-                config::path(cx.home).display()
-            ));
-        }
 
         let firewall = match sudo {
             Some(prompt) => {

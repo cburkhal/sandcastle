@@ -283,3 +283,4 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #vendor-failures[hidden], #new-box[hidden] { display: none; }
 
 #empty { max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+#settings .field-title { font-weight: 500; margin-bottom: 6px; }

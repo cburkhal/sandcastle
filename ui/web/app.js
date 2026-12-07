@@ -769,6 +769,9 @@ function renderService(working) {
     ? "Saved keys: none. The next unlock asks for your Bitwarden master password and saves the keys it reads."
     : `Saved keys: ${keys} from your Bitwarden vault, in the macOS Keychain.`;
   $("forget-keys").disabled = working || keys === 0;
+  // Only for keys in Bitwarden: Keychain keys have no copies to remove.
+  const usesVault = Boolean(savedSettings) && savedSettings.vendors.some((v) => v.api_key.startsWith("bitwarden://"));
+  $("saved-keys").parentElement.hidden = keys === 0 && !usesVault;
 }
 
 for (const [id, action, busyText] of [
@@ -1270,16 +1273,19 @@ function segmentButtons(group, values, pressed, onPick) {
 function chooseNewBoxVendor(vendor) {
   newBox.vendor = vendor;
   segmentButtons($("new-box-vendors"), [...current.vendors, CLAUDE_CHOICE], vendor, chooseNewBoxVendor);
-  $("new-box-hint").textContent = vendor === CLAUDE_CHOICE
+  const none = current.vendors.length === 0
+    ? " For OpenCode boxes, add a vendor (an LLM gateway and its key) in Settings first." : "";
+  $("new-box-hint").textContent = (vendor === CLAUDE_CHOICE
     ? "Claude Code with your Claude subscription, driven from the Claude app through Remote Control. You log in once in Terminal after the box starts. The login stays in this box; it cannot use a vendor."
-    : "A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.";
+    : "A vendor: OpenCode, chat in your browser. You can change the vendor later while the box is stopped.") + none;
 }
 
 function openNewBox(path) {
   newBox = { path, vendor: null };
   $("new-box-folder").textContent = path;
-  // The vendor named "default" if there is one, else the first.
-  chooseNewBoxVendor(current.vendors.includes("default") ? "default" : current.vendors[0] || null);
+  // The vendor named "default" if there is one, else the first; without
+  // vendors only Claude (subscription) can start (owner answer 72).
+  chooseNewBoxVendor(current.vendors.includes("default") ? "default" : current.vendors[0] || CLAUDE_CHOICE);
   view = "new-box";
   render();
   $("new-box").querySelector("button[type=submit]").focus();
