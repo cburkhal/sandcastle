@@ -93,8 +93,28 @@ fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str)
         )?)?,
     };
     let waits = |why: String| Proposal { url: Some(url.clone()), auto_merge: false, note: why };
+    // From here on the pull request exists: every problem keeps its link.
+    Ok(match merge(gh, repo, slug, base, number, &url, &info) {
+        Ok(proposal) => proposal,
+        Err(error) => waits(format!("Pull request {url} waits for you: {error:#}")),
+    })
+}
 
-    if !required_checks(gh, repo, slug, base)? {
+fn merge(gh: &Path, repo: &Path, slug: &str, base: &str, number: u64, url: &str, info: &Value) -> Result<Proposal> {
+    let waits = |why: String| Proposal { url: Some(url.to_string()), auto_merge: false, note: why };
+    let checks = match required_checks(gh, repo, slug, base) {
+        Ok(checks) => checks,
+        // GitHub Free has no branch protection or rulesets for private
+        // repositories, so there can be no required checks.
+        Err(error) if format!("{error:#}").contains("Upgrade to GitHub Pro") => {
+            return Ok(waits(format!(
+                "Pull request {url} waits for you: {slug} is private on GitHub Free, which has no required status \
+                 checks or auto-merge for private repositories. Merge it yourself, or use GitHub Pro."
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if !checks {
         return Ok(waits(format!(
             "Pull request {url} waits for you: {base} has no required status checks, so auto-merge would merge it \
              untested. Add required checks to {base} to let it merge by itself."
@@ -114,9 +134,9 @@ fn open(gh: &Path, repo: &Path, slug: &str, head: &str, title: &str, body: &str)
         .map(|(_, flag)| flag)
         .ok_or_else(|| anyhow!("{slug} allows no merge method"))?;
     run(gh, repo, &["pr", "merge", &number.to_string(), "--repo", slug, "--auto", method])
-        .with_context(|| format!("pull request {url} is open, but auto-merge could not be turned on"))?;
+        .context("auto-merge could not be turned on")?;
     Ok(Proposal {
-        url: Some(url.clone()),
+        url: Some(url.to_string()),
         auto_merge: true,
         note: format!("Pull request {url} merges into {base} by itself once its required checks pass."),
     })
@@ -280,6 +300,22 @@ esac
         let proposal = propose_fake(&gh, &dir);
         assert!(!proposal.auto_merge);
         assert!(proposal.note.contains("Allow auto-merge"), "{}", proposal.note);
+    }
+
+    #[test]
+    fn a_private_repo_on_github_free_keeps_its_pull_request_link() {
+        let (gh, dir) = fake_gh("free", REPO, PROTECTED, "[]", "[]");
+        let script = fs::read_to_string(&gh).unwrap().replace(
+            r#"cat "$d/rules.json" ;;"#,
+            r#"echo "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)" >&2; exit 1 ;;"#,
+        );
+        fs::write(&gh, script).unwrap();
+        // Without classic protection the rules endpoint is asked next.
+        fs::write(dir.join("branch.json"), r#"{"protected": false}"#).unwrap();
+        let proposal = propose_fake(&gh, &dir);
+        assert!(!proposal.auto_merge);
+        assert_eq!(proposal.url.as_deref(), Some("https://github.com/acme/app/pull/7"));
+        assert!(proposal.note.contains("GitHub Free"), "{}", proposal.note);
     }
 
     #[test]
