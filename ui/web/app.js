@@ -353,7 +353,7 @@ function render() {
   $("firewall-state").textContent = !current.firewall
     ? "WARNING: started with --no-firewall. Boxes can reach other services on this Mac."
     : current.unlocked
-      ? `${current.service === "on" ? "Firewall service" : "Firewall helper"}${current.needs_password ? "" : ", keys from Keychain"}`
+      ? (current.service === "on" ? "Firewall on, through the service" : "Firewall on")
       : "";
   $("firewall-state").className = current.firewall ? "hint" : "problem";
   const settingsOpen = view === "settings";
@@ -926,7 +926,7 @@ function vendorRow(vendor) {
       key.type = "text";
       key.value = reference;
       key.placeholder = "bitwarden://<item name>/password";
-      keyHint.textContent = "Where the key is in your vault, never the key itself.";
+      keyHint.textContent = "Where the key is in your vault, never the key itself. The gateway URL can be a reference too, such as bitwarden://<item>/uri.";
     }
   };
   store.addEventListener("change", () => {
@@ -937,7 +937,7 @@ function vendorRow(vendor) {
 
   row.append(
     head,
-    field("Gateway URL", "base_url", "https://<gateway-host>", "Starts with https://, or a reference such as bitwarden://<item>/uri."),
+    field("Gateway URL", "base_url", "https://<gateway-host>", "Starts with https://. With or without /v1."),
     storeWrap,
     keyWrap,
   );
@@ -1520,6 +1520,7 @@ $("unlock").addEventListener("submit", async (event) => {
   if (!ok) field.focus();
 });
 
+$("empty-add").addEventListener("click", () => $("add").click());
 $("lock").addEventListener("click", () => run({ busy: "Stopping all boxes and locking.", failed: "Locking had a problem", kind: "lock" }, () => invoke("lock")));
 
 $("add").addEventListener("click", async () => {

@@ -280,7 +280,12 @@
       </section>
     </section>
 
-    <p id="empty" hidden>No boxes yet. Add a folder with the + button. A Git repository is cloned into its box; any other folder gets an empty box.</p>
+    <section id="empty" hidden>
+      <h1>Add your first folder</h1>
+      <p>Each folder gets its own box: a small Linux VM where the agent works on its own copy of your code. A Git repository is cloned into it (only what is committed); a folder of repositories gets all of them; any other folder gets an empty box.</p>
+      <p class="hint">Your folder stays as it is. The agent's work comes back as sandcastle/&lt;branch&gt; when you fetch it or let it push.</p>
+      <div class="actions"><button id="empty-add" class="primary" type="button">Add a folder</button></div>
+    </section>
   </div>
 
   <!-- Fixed: unsaved text fields, or a restart that would apply them. -->

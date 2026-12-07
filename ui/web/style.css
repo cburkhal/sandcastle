@@ -281,3 +281,5 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #vendor-failures { display: flex; flex-direction: column; gap: 12px; }
 #vendor-failures ul { padding-left: 18px; overflow-wrap: anywhere; }
 #vendor-failures[hidden], #new-box[hidden] { display: none; }
+
+#empty { max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
