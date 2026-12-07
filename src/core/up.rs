@@ -158,6 +158,14 @@ pub fn allowed_hosts(global: &[String], extra: &[String]) -> Vec<String> {
     all
 }
 
+/// What a box may reach: public hosts (the config's allowlist, the agent's
+/// own hosts, the box's extra hosts) and hosts on the owner's network.
+pub fn box_hosts(config: &Config, agent: &dyn Agent, record: &BoxRecord) -> (Vec<String>, Vec<String>) {
+    let mut global = config.egress.allow.clone();
+    global.extend(agent.hosts().iter().map(|host| host.to_string()));
+    (allowed_hosts(&global, &record.extra_hosts), allowed_hosts(&config.egress.private, &record.private_hosts))
+}
+
 /// A box that is up, with its relay. Stop it with [`RunningBox::stop`].
 pub struct RunningBox {
     pub name: String,
@@ -358,10 +366,9 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
         private_hosts,
         agent: Some(kind.clone()),
     };
-    let mut global = session.config.egress.allow.clone();
-    global.extend(agent.hosts().iter().map(|host| host.to_string()));
-    let public = allowed_hosts(&global, &record.extra_hosts);
-    let private = allowed_hosts(&session.config.egress.private, &record.private_hosts);
+    // Read now, not at unlock: Settings saved since then apply to this start.
+    let config = config::load(cx.home)?;
+    let (public, private) = box_hosts(&config, agent, &record);
     // Everything the box may reach, for the agent's instructions and the app.
     let allow = allowed_hosts(&public, &private);
     state::save(cx.home, &record)?;
@@ -387,12 +394,15 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
     fs::create_dir_all(helper.parent().expect("the helper has a folder"))?;
     fs::write(&helper, push::helper_script(&gateway.to_string(), CONTROL_PORT))?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+    let fetcher = box_dir.join("config/bin").join(push::FETCH_NAME);
+    fs::write(&fetcher, push::fetch_script(&gateway.to_string(), CONTROL_PORT))?;
+    fs::set_permissions(&fetcher, fs::Permissions::from_mode(0o755))?;
 
     // --- 3. The box. From here on, failures must remove it again. ---
     let password = relay::random_token(32)?;
     let spec = box_spec(
         agent,
-        &session.config,
+        &config,
         &record,
         &image_tag,
         &box_dir.join("config"),
@@ -435,6 +445,16 @@ pub async fn start(cx: &App<'_>, session: &Session, plan: Plan) -> Result<Runnin
             }
             Err(error)
         }
+    }
+}
+
+/// The control port's answer for what the gate decided.
+fn reply(answer: Answer) -> (StatusCode, String) {
+    match answer {
+        Answer::Published(message) => (StatusCode::OK, message),
+        Answer::Queued(message) => (StatusCode::ACCEPTED, message),
+        Answer::Refused(message) => (StatusCode::FORBIDDEN, message),
+        Answer::Failed(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -495,14 +515,12 @@ async fn serve(
     tasks.push(tokio::spawn(egress.serve(egress_listener)));
 
     // `git push` in the box arrives here; the gate decides by the box's mode.
-    let gate = push::Gate::new(cx, name, sources, log.clone());
+    // `sandcastle-fetch` too: the Mac fetches the owner's remote for it.
+    let gate = Arc::new(push::Gate::new(cx, name, sources, log.clone()));
+    let fetch_gate = gate.clone();
     let control = Arc::new(Control::new(
-        move |request| match gate.request(request) {
-            Answer::Published(message) => (StatusCode::OK, message),
-            Answer::Queued(message) => (StatusCode::ACCEPTED, message),
-            Answer::Refused(message) => (StatusCode::FORBIDDEN, message),
-            Answer::Failed(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
-        },
+        move |request| reply(gate.request(request)),
+        move |repo| reply(fetch_gate.fetch(repo)),
         log.clone(),
     ));
     tasks.push(tokio::spawn(http::serve(control_listener, Some(box_ip), log.clone(), move |request| {

@@ -292,6 +292,9 @@ struct BoxView {
     extra_hosts: Vec<String>,
     /// Hosts on the owner's network, for this box only.
     private_hosts: Vec<String>,
+    /// Running, and its hosts changed since it started (here or in
+    /// Settings): they apply only after a restart.
+    hosts_pending: bool,
     /// The agent's kind and its name for people.
     agent: String,
     agent_title: String,
@@ -396,11 +399,19 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             }
         }
     }
+    let config = config::load(&inner.home).ok();
     let views = records
         .into_iter()
         .map(|record| {
             let agent = cx.agent(record.agent.as_deref()).unwrap_or(cx.default_agent());
             let running = boxes.contains_key(&record.name);
+            let hosts_pending = match (boxes.get(&record.name), &config) {
+                (Some(box_), Some(config)) => {
+                    let (public, private) = sandcastle::core::up::box_hosts(config, agent, &record);
+                    sandcastle::core::up::allowed_hosts(&public, &private) != box_.allowed_hosts
+                }
+                _ => false,
+            };
             let login = agent.login().filter(|_| running);
             let login_steps: Vec<LoginStepView> = login
                 .map(|login| login.steps.into_iter().map(|step| LoginStepView { title: step.title, hint: step.hint }).collect())
@@ -422,6 +433,7 @@ async fn status(inner: Shared<'_>) -> Result<Status, String> {
             vendor: record.vendor,
             extra_hosts: record.extra_hosts,
             private_hosts: record.private_hosts,
+            hosts_pending,
             name: record.name,
             repo: record.repo.display().to_string(),
             }

@@ -10,6 +10,11 @@
 //! but the name of one of its branches (and, in a box with several repos,
 //! which of them); it can never touch another branch of the remote.
 //!
+//! `sandcastle/*` belongs to the box, so a rebased branch replaces what was
+//! published there (`--force-with-lease`, against what the Mac last saw).
+//! The owner's review says how many published commits it drops, and
+//! `always` mode waits for the owner on every such rewrite.
+//!
 //! Known limit: once a branch is on the remote, CI that runs on pushes runs
 //! the agent's code with the secrets those workflows have. `always` mode
 //! therefore queues every push that changes CI configuration, but it cannot
@@ -17,8 +22,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -58,8 +65,9 @@ pub struct Request {
     pub reason: Option<String>,
 }
 
-/// What the agent is told. The text goes to the agent, so it holds nothing
-/// from the host beyond the branch name the agent sent.
+/// What the agent is told. Besides the branch name the agent sent, only a
+/// failure's Git output reaches it, trimmed and with credentials removed
+/// ([`for_agent`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     Published(String),
@@ -77,6 +85,10 @@ pub struct Summary {
     /// `git diff --stat` of those commits.
     pub stat: String,
     pub touches_ci: bool,
+    /// Commits already published as `sandcastle/<branch>` that publishing
+    /// would drop: more than 0 means the agent rewrote the branch.
+    #[serde(default)]
+    pub drops: usize,
 }
 
 /// A branch name the agent may ask for. Stricter than Git: it ends up in
@@ -197,8 +209,13 @@ pub struct Gate {
     /// The box's repos, each with the command that fetches from its clone
     /// (see [`git::upload_pack_command`]).
     repos: Vec<(Source, Vec<String>)>,
+    /// When each repo's remote was last fetched for the box.
+    fetched: Mutex<HashMap<String, Instant>>,
     log: Log,
 }
+
+/// How often the box may make the Mac fetch one repo's remote.
+const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Gate {
     pub fn new(cx: &App, box_name: &str, sources: &[Source], log: Log) -> Self {
@@ -208,6 +225,7 @@ impl Gate {
             home: cx.home.to_path_buf(),
             box_name: box_name.to_string(),
             repos: sources.iter().map(|source| (source.clone(), git::upload_pack_command(cx, box_name, source))).collect(),
+            fetched: Mutex::new(HashMap::new()),
             log,
         }
     }
@@ -224,31 +242,82 @@ impl Gate {
                 "This is not a branch name sandcastle can publish. Use letters, digits, '.', '_', '-' and '/'.".into(),
             );
         }
-        let found = self.repos.iter().find(|(source, _)| match &source.name {
-            None => repo == git::ONE_REPO,
-            Some(name) => name == repo,
-        });
-        let Some((source, server)) = found else {
-            if self.repos.is_empty() {
-                return Answer::Refused(
-                    "The owner's folder is not a Git repository, so there is nowhere to publish from. Tell the user.".into(),
-                );
-            }
-            self.log.refused("push: refused a request for a repository the box does not have");
-            let names: Vec<&str> = self.repos.iter().filter_map(|(source, _)| source.name.as_deref()).collect();
-            return Answer::Refused(format!(
-                "This box has no repository to publish this from. Run `git push origin <branch>` inside one of: {}.",
-                names.join(", ")
-            ));
+        let (source, server) = match self.find(repo, "git push origin <branch>") {
+            Ok(found) => found,
+            Err(answer) => return answer,
         };
         let repo = source.name.as_deref();
         match self.decide(source, server, branch) {
             Ok(answer) => answer,
             Err(error) => {
-                // The reason may name host paths or the remote; it stays on the host.
                 self.log.line(&format!("push: publishing {} failed: {error:#}", label(repo, branch)));
                 Answer::Failed(format!(
-                    "Publishing {branch} failed on the owner's Mac. The owner sees the reason; tell them. Do not retry."
+                    "Publishing {branch} failed on the owner's Mac:\n{}\n                     Fix what you can in the box (for example: run `sandcastle-fetch`, then rebase), then push again. \
+                     Otherwise tell the user. Do not retry the same push unchanged.",
+                    for_agent(&format!("{error:#}"))
+                ))
+            }
+        }
+    }
+
+    /// The repo a request names: `origin` for the box's only one, else a
+    /// folder name. `command` is what the agent should run, for the answer.
+    fn find(&self, repo: &str, command: &str) -> Result<(&Source, &[String]), Answer> {
+        let found = self.repos.iter().find(|(source, _)| match &source.name {
+            None => repo == git::ONE_REPO,
+            Some(name) => name == repo,
+        });
+        match found {
+            Some((source, server)) => Ok((source, server)),
+            None if self.repos.is_empty() => Err(Answer::Refused(
+                "The owner's folder is not a Git repository, so there is no remote to reach. Tell the user.".into(),
+            )),
+            None => {
+                self.log.refused("control: refused a request for a repository the box does not have");
+                let names: Vec<&str> = self.repos.iter().filter_map(|(source, _)| source.name.as_deref()).collect();
+                Err(Answer::Refused(format!(
+                    "This box has no such repository. Run `{command}` inside one of: {}.",
+                    names.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// The agent asks the Mac to fetch the owner's remote for one repo, so
+    /// the box sees it as `upstream/*` after its own `git fetch origin`.
+    /// Read-only toward the remote; at most once per [`FETCH_INTERVAL`] per
+    /// repo, later asks within it reuse the last fetch. Blocking.
+    pub fn fetch(&self, repo: &str) -> Answer {
+        let (source, _) = match self.find(repo.trim(), "sandcastle-fetch") {
+            Ok(found) => found,
+            Err(answer) => return answer,
+        };
+        let key = source.name.clone().unwrap_or_default();
+        let what = source.name.as_deref().map(|name| format!(" for {name}")).unwrap_or_default();
+        {
+            let fetched = self.fetched.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(when) = fetched.get(&key) {
+                if when.elapsed() < FETCH_INTERVAL {
+                    return Answer::Published(format!(
+                        "The owner's Mac fetched the remote{what} {} seconds ago; using that.",
+                        when.elapsed().as_secs()
+                    ));
+                }
+            }
+        }
+        let host = source.host_repo();
+        let result = remote(host).and_then(|remote| fetch_remote(host, &remote).map(|()| remote));
+        self.fetched.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Instant::now());
+        match result {
+            Ok(remote) => {
+                self.log.line(&format!("fetch: fetched {remote}{what} for the box"));
+                Answer::Published(format!("The owner's Mac fetched its remote {remote}{what}."))
+            }
+            Err(error) => {
+                self.log.line(&format!("fetch: fetching the remote{what} failed: {error:#}"));
+                Answer::Failed(format!(
+                    "Fetching the remote{what} failed on the owner's Mac:\n{}\nTell the user; do not retry right away.",
+                    for_agent(&format!("{error:#}"))
                 ))
             }
         }
@@ -282,8 +351,12 @@ impl Gate {
             PushMode::Ask => wait(None),
             PushMode::Always => {
                 git::fetch_with(host, server)?;
-                if summarize(host, branch)?.touches_ci {
+                let summary = summarize(host, branch)?;
+                if summary.touches_ci {
                     return wait(Some("it changes CI configuration".into()));
+                }
+                if summary.drops > 0 {
+                    return wait(Some(format!("it rewrites the published branch: {} published commit(s) dropped", summary.drops)));
                 }
                 let published = push_to_remote(host, branch)?;
                 dismiss(&self.home, &self.box_name, repo, branch)?;
@@ -292,6 +365,44 @@ impl Gate {
             }
         }
     }
+}
+
+/// Longest error text the agent gets, in lines and in bytes.
+const AGENT_LINES: usize = 20;
+const AGENT_BYTES: usize = 2000;
+
+/// An error from the Mac as the agent may read it: credentials in URLs
+/// (`https://user:token@host`) masked, lines that name an authorization
+/// header dropped, and cut to [`AGENT_LINES`] lines and [`AGENT_BYTES`].
+/// Host paths and the remote's name stay readable: the agent needs them to
+/// understand the failure, and they are no secret from it.
+pub fn for_agent(error: &str) -> String {
+    let mut text = String::new();
+    for line in error.lines().filter(|line| !line.to_ascii_lowercase().contains("authorization")).take(AGENT_LINES) {
+        let mut line = line.to_string();
+        let mut from = 0;
+        while let Some(found) = line[from..].find("://") {
+            let start = from + found + 3;
+            let end = line[start..].find(|c: char| c.is_whitespace() || c == '/').map_or(line.len(), |i| start + i);
+            if let Some(at) = line[start..end].rfind('@') {
+                line.replace_range(start..start + at, "***");
+                from = start + 4;
+            } else {
+                from = start;
+            }
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    if text.len() > AGENT_BYTES {
+        let mut cut = AGENT_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("…\n");
+    }
+    text.trim_end().to_string()
 }
 
 /// Where a branch went.
@@ -358,11 +469,44 @@ fn summarize(repo: &Path, branch: &str) -> Result<Summary> {
         }
         None => String::new(),
     };
-    Ok(Summary { branch: branch.to_string(), commits, stat: stat.trim_end().to_string(), touches_ci })
+    let drops = match published_tip(repo, branch) {
+        Some(published) if git(repo, &["merge-base", "--is-ancestor", &published, &tip]).is_err() => {
+            git(repo, &["rev-list", "--count", &format!("{tip}..{published}")])?.trim().parse().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    Ok(Summary { branch: branch.to_string(), commits, stat: stat.trim_end().to_string(), touches_ci, drops })
+}
+
+/// The commit `sandcastle/<branch>` had on the owner's remote when the Mac
+/// last pushed or fetched it; `None` if it was never published.
+fn published_tip(repo: &Path, branch: &str) -> Option<String> {
+    let remote = remote(repo).ok()?;
+    let tracking = format!("refs/remotes/{remote}/{REMOTE}/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &format!("{tracking}^{{commit}}")]).ok().map(|sha| sha.trim().to_string())
+}
+
+/// `git fetch --prune <remote>` in the host repo, with the owner's own Git
+/// setup, for the box. It must never wait for a password or passphrase:
+/// nothing may prompt after unlock, so a remote that needs one fails.
+fn fetch_remote(repo: &Path, remote: &str) -> Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "fetch", "--prune", "--quiet", remote])
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .output()
+        .context("could not run git")?;
+    if !output.status.success() {
+        bail!("git fetch {remote} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
 }
 
 /// The remote a branch is published to: `origin`, or the only one.
-fn remote(repo: &Path) -> Result<String> {
+pub(crate) fn remote(repo: &Path) -> Result<String> {
     let listing = git(repo, &["remote"])?;
     let remotes: Vec<&str> = listing.lines().filter(|name| *name != REMOTE).collect();
     match remotes.as_slice() {
@@ -374,16 +518,21 @@ fn remote(repo: &Path) -> Result<String> {
 }
 
 /// Push what was fetched for `branch` to `sandcastle/<branch>` on the remote,
-/// with the owner's own Git setup. Never forced: the agent cannot rewrite
-/// what is already published.
+/// with the owner's own Git setup. A rewritten branch replaces the published
+/// one only if that is still what the Mac last saw there (a lease): a push
+/// to it from elsewhere is never overwritten. Nothing outside `sandcastle/`
+/// is ever touched.
 fn push_to_remote(repo: &Path, branch: &str) -> Result<Published> {
     let remote = remote(repo)?;
     let published = format!("{REMOTE}/{branch}");
     let refspec = format!("{}:refs/heads/{published}", tracking_ref(branch));
+    // Empty: the branch must not exist on the remote yet.
+    let expected = published_tip(repo, branch).unwrap_or_default();
+    let lease = format!("--force-with-lease=refs/heads/{published}:{expected}");
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["push", "--porcelain", &remote, &refspec])
+        .args(["push", "--porcelain", &lease, &remote, &refspec])
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -468,6 +617,12 @@ pub fn instructions(sources: &[Source], allowed_hosts: &[String], own_login: boo
          Mac to publish your branch as `{REMOTE}/<branch>` on the owner's remote{of_it}. The answer says what happened: \
          published, waiting for the owner's approval, or publishing is off for this box. In the last two cases \
          do not retry; tell the user which branch is ready. The owner can also take your commits without a push.\n\
+         - `{REMOTE}/<branch>` is yours: after a rebase you may push the branch again. Replacing published commits \
+         waits for the owner's approval.\n\
+         - `sandcastle-fetch`{where_} asks the owner's Mac to fetch their remote, then fetches here: the remote's \
+         branches show as `upstream/<branch>` (for example `upstream/main`, to rebase onto). At most every 30 \
+         seconds; it only reads from the remote.\n\
+         - If a push fails, the answer includes Git's error from the owner's Mac.\n\
          - You cannot change `main` or any other branch of the owner's remote, and you cannot open pull requests. \
          After a successful push, tell the user the branch name so they can open one.\n",
         where_ = if names.is_empty() { "" } else { " inside the repository's folder" },
@@ -516,6 +671,40 @@ pub fn instructions(sources: &[Source], allowed_hosts: &[String], own_login: boo
 pub fn helper_script(host: &str, port: u16) -> String {
     HELPER.replace("@HOST@", host).replace("@PORT@", &port.to_string())
 }
+
+/// The `sandcastle-fetch` command in the box, asking the relay at
+/// `host:port` to fetch the owner's remote.
+pub fn fetch_script(host: &str, port: u16) -> String {
+    FETCH_SCRIPT.replace("@HOST@", host).replace("@PORT@", &port.to_string())
+}
+
+/// Name of the command in the box.
+pub const FETCH_NAME: &str = "sandcastle-fetch";
+
+const FETCH_SCRIPT: &str = r#"#!/bin/bash
+# Installed by sandcastle. Asks the owner's Mac to fetch the remote of this
+# repository (read-only), then fetches here: the remote's branches show as
+# upstream/<branch>. This box itself never talks to the remote.
+url="$(git config --get remote.origin.pushurl 2>/dev/null)"
+case "$url" in
+  sandcastle::*) repo="${url#sandcastle::}" ;;
+  *) echo "sandcastle-fetch: run it inside one of the repositories sandcastle set up." >&2; exit 2 ;;
+esac
+if ! exec 3<>/dev/tcp/@HOST@/@PORT@; then
+  echo "sandcastle-fetch: sandcastle on the owner's Mac did not answer." >&2
+  exit 1
+fi
+printf 'POST /fetch HTTP/1.1\r\nHost: @HOST@:@PORT@\r\nContent-Type: text/plain\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+  "${#repo}" "$repo" >&3
+response="$(cat <&3)"
+exec 3<&- 3>&-
+head="${response%%$'\r'*}"
+status="${head#* }"
+status="${status%% *}"
+echo "sandcastle: ${response#*$'\r\n\r\n'}" >&2
+[ "$status" = 200 ] || exit 1
+git fetch --quiet origin && echo "Fetched. The remote's branches are upstream/<branch>."
+"#;
 
 /// Name under which Git finds the helper for `sandcastle::` URLs.
 pub const HELPER_NAME: &str = "git-remote-sandcastle";
@@ -675,12 +864,39 @@ mod tests {
     }
 
     #[test]
-    fn a_rewritten_branch_is_not_forced_onto_the_remote() {
-        let (root, host) = repo_with_agent_branch("noforce", "echo b > b && git add b && git commit -qm 'add b'");
+    fn a_rewritten_branch_replaces_the_published_one_under_a_lease() {
+        let (root, host) = repo_with_agent_branch("rewrite", "echo b > b && git add b && git commit -qm 'add b'");
+        assert_eq!(summarize(&host, "work").unwrap().drops, 0, "never published: nothing to drop");
         push_to_remote(&host, "work").unwrap();
         sh(&host, "git checkout -q -b other main && echo c > c && git add c && git commit -qm rewritten && git update-ref refs/remotes/sandcastle/work HEAD && git checkout -q main");
+        assert_eq!(summarize(&host, "work").unwrap().drops, 1);
+        push_to_remote(&host, "work").unwrap();
+        let remote_tip = git(&root.join("remote.git"), &["log", "-1", "--format=%s", "refs/heads/sandcastle/work"]).unwrap();
+        assert_eq!(remote_tip.trim(), "rewritten");
+        assert_eq!(summarize(&host, "work").unwrap().drops, 0);
+
+        // Someone else pushed to the branch: the lease fails, nothing is overwritten.
+        sh(&root, "git clone -q remote.git other && cd other && git checkout -q sandcastle/work && echo d > d && git add d && git -c user.name=t -c user.email=t@x.invalid commit -qm theirs && git push -q origin sandcastle/work");
+        sh(&host, "git checkout -q -b again main && echo e > e && git add e && git commit -qm again && git update-ref refs/remotes/sandcastle/work HEAD && git checkout -q main");
         assert!(push_to_remote(&host, "work").is_err());
+        let remote_tip = git(&root.join("remote.git"), &["log", "-1", "--format=%s", "refs/heads/sandcastle/work"]).unwrap();
+        assert_eq!(remote_tip.trim(), "theirs");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn errors_reach_the_agent_without_credentials() {
+        let error = "git push to origin failed: fatal: unable to access 'https://bob:ghp_secret@github.com/o/r.git/': 403\n\
+                     Authorization: Bearer abc\nremote: rejected, see ssh://git@host.example/x";
+        let text = for_agent(error);
+        assert!(!text.contains("ghp_secret") && !text.contains("bob"), "{text}");
+        assert!(!text.contains("Bearer"), "{text}");
+        assert!(text.contains("https://***@github.com/o/r.git/"), "{text}");
+        assert!(text.contains("ssh://***@host.example/x"), "{text}");
+        assert!(text.contains("403"), "{text}");
+        let long = "x\n".repeat(100);
+        assert_eq!(for_agent(&long).lines().count(), AGENT_LINES);
+        assert!(for_agent(&"é".repeat(3000)).len() <= AGENT_BYTES + "…".len());
     }
 
     #[test]
@@ -729,6 +945,7 @@ mod tests {
             home: home.clone(),
             box_name: "sc-a".into(),
             repos: sources.iter().map(|source| (source.clone(), Vec::new())).collect(),
+            fetched: Mutex::new(HashMap::new()),
             log: Log::discard(),
         };
         // The default mode queues; nothing is fetched.
@@ -744,6 +961,25 @@ mod tests {
             pending(&home, "sc-a").unwrap().into_iter().map(|r| label(r.repo.as_deref(), &r.branch)).collect();
         assert_eq!(waiting, ["test: fix", "main-fix"]);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_box_can_make_the_mac_fetch_its_remote_at_a_limited_rate() {
+        let (root, host) = repo_with_agent_branch("fetch", "true");
+        sh(&root, "git clone -q remote.git other && cd other && git checkout -q -B main origin/main && echo n > n && git add n && git -c user.name=t -c user.email=t@x.invalid commit -qm new && git push -q origin main");
+        let gate = Gate {
+            home: root.join("home"),
+            box_name: "sc-a".into(),
+            repos: vec![(Source { name: None, git_dir: host.join(".git") }, Vec::new())],
+            fetched: Mutex::new(HashMap::new()),
+            log: Log::discard(),
+        };
+        assert!(matches!(gate.fetch("origin"), Answer::Published(text) if text.contains("fetched its remote origin")));
+        let tip = git(&host, &["log", "-1", "--format=%s", "refs/remotes/origin/main"]).unwrap();
+        assert_eq!(tip.trim(), "new");
+        assert!(matches!(gate.fetch("origin"), Answer::Published(text) if text.contains("seconds ago")));
+        assert!(matches!(gate.fetch("stack"), Answer::Refused(_)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

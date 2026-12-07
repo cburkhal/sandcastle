@@ -183,6 +183,12 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn print_summary(summary: &push::Summary) {
+    if summary.drops > 0 {
+        println!(
+            "REWRITE: publishing replaces {REMOTE}/{} on the remote and drops {} commit(s) published there before.",
+            summary.branch, summary.drops
+        );
+    }
     if summary.commits.is_empty() {
         println!("Branch {}: nothing new; every commit is already in this repo or on its remote.", summary.branch);
         return;

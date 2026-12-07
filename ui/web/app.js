@@ -753,6 +753,7 @@ function renderPublishing(box, working) {
           ? [`${summary.commits.length} new commit(s) on ${summary.branch}:`, ...summary.commits.map((c) => `  ${c}`), "", summary.stat]
           : [`Nothing new on ${summary.branch}: every commit is already in your repository or on its remote.`];
         if (summary.touches_ci) lines.push("", "WARNING: these commits change CI configuration. CI may run them with its secrets once published.");
+        if (summary.drops > 0) lines.unshift(`REWRITE: publishing replaces sandcastle/${summary.branch} on your remote and drops ${summary.drops} commit(s) published there before, including any you reviewed.`, "");
         const where = repo ? ` in ${repo}` : "";
         lines.push("", `Read the changes in a terminal${where}: git log -p sandcastle/${summary.branch} --not --branches --remotes`);
         reviewed = { box: box.name, repo, branch: request.branch, text: lines.join("\n") };
@@ -903,7 +904,30 @@ function renderBoxSettings(box, working) {
   }
   $("box-hosts").disabled = working;
   $("box-private").disabled = working;
-  $("box-hosts-save").disabled = working;
+  renderHostsActions(box, working);
+}
+
+// Hosts apply at the next start. For a running box that means a restart:
+// unsaved edits offer Save and "Save and restart"; saved but not applied
+// ones (here or in Settings) leave only "Restart box", in amber.
+function hostsEdited(box) {
+  const same = (a, b) => a.length === b.length && a.every((host, i) => host === b[i]);
+  return !same(hostLines($("box-hosts").value), box.extra_hosts) || !same(hostLines($("box-private").value), box.private_hosts);
+}
+
+function renderHostsActions(box, working) {
+  const edited = hostsEdited(box);
+  const pending = box.running && (edited || box.hosts_pending);
+  $("box-hosts-save").hidden = !edited && box.hosts_pending;
+  $("box-hosts-save").disabled = working || !edited;
+  $("box-hosts-restart").hidden = !pending;
+  $("box-hosts-restart").disabled = working;
+  $("box-hosts-restart").textContent = edited ? "Save and restart box" : "Restart box";
+  $("box-hosts-note").className = pending ? "warning" : "hint";
+  $("box-hosts-note").textContent = !box.running ? "Applies when the box starts next."
+    : edited ? "The running box keeps its current hosts until it restarts."
+    : box.hosts_pending ? "Saved, but the running box still uses its old hosts. Restart it to apply them; the chat and the box's files stay."
+    : "Changes apply when the box restarts.";
 }
 
 function showNewBoxHosts() {
@@ -914,9 +938,23 @@ function showNewBoxHosts() {
 }
 
 for (const id of ["box-hosts", "box-private"]) {
-  $(id).addEventListener("input", () => { hostsDirty = true; showNewBoxHosts(); });
+  $(id).addEventListener("input", () => {
+    hostsDirty = true;
+    showNewBoxHosts();
+    const box = current.boxes.find((b) => b.name === selected);
+    if (box) renderHostsActions(box, Boolean(busy));
+  });
 }
-$("box-hosts-save").addEventListener("click", async () => {
+
+$("box-hosts-restart").addEventListener("click", async () => {
+  const box = current.boxes.find((b) => b.name === selected);
+  if (!box) return;
+  if (hostsEdited(box) && !(await saveBoxHosts())) return;
+  const stopped = await run({ busy: "Stopping the box.", failed: `Could not stop the box for ${folderName(box.repo)}`, kind: "stop", box: box.name },
+    () => invoke("stop_box", { name: box.name }));
+  if (stopped) await startBox(box.repo, box.name);
+});
+async function saveBoxHosts() {
   const name = selected;
   const ok = await run({ busy: "Saving the hosts.", failed: "Could not save the hosts", kind: "hosts" },
     () => invoke("set_box_hosts", { name, hosts: hostLines($("box-hosts").value), private: hostLines($("box-private").value) }));
@@ -925,7 +963,10 @@ $("box-hosts-save").addEventListener("click", async () => {
     hostsShown = null;
     render();
   }
-});
+  return ok;
+}
+
+$("box-hosts-save").addEventListener("click", saveBoxHosts);
 
 // Vendors whose key failed at unlock. Continue hides the list until it changes.
 let failuresDismissed = null;

@@ -216,9 +216,10 @@
       <label for="box-private">Hosts on your own network (LAN, Tailscale) for this box. Only these may resolve to private or Tailscale addresses.</label>
       <textarea id="box-private" rows="2" spellcheck="false" aria-describedby="box-private-warning"></textarea>
       <p id="box-private-warning" class="warning" hidden></p>
-      <div class="row">
-        <p class="hint">Applies when the box starts next.</p>
+      <p id="box-hosts-note" class="hint">Applies when the box starts next.</p>
+      <div class="actions">
         <button id="box-hosts-save">Save hosts</button>
+        <button id="box-hosts-restart" class="decide" hidden>Save and restart box</button>
       </div>
     </section>
 
